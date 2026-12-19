@@ -233,7 +233,8 @@ namespace PrismaUIBridge {
     static std::atomic<bool> g_confirmationDomReady{false};
     static std::atomic<bool> g_confirmationVisible{false};
     static std::mutex g_confirmationMutex;
-    static ConfirmationCallback g_confirmationCallback;
+    static std::function<void(std::string)> g_confirmationCallback;
+    static bool g_rollbackConfirmation = false;
     static std::string g_confirmationPayload;
     static std::uint64_t g_confirmationRequestId = 0;
     
@@ -330,7 +331,7 @@ namespace PrismaUIBridge {
     static void OnConfirmationCommand(const char* argument);
     static void CreateConfirmationPanel();
     static bool PresentConfirmationPayload();
-    static void ResolveConfirmation(bool accepted);
+    static void ResolveConfirmation(const std::string& command);
     static void OnBrowserCommand(const char* argument);
     void HideSettingsMenu();
     void HideMasterMenu();
@@ -6236,7 +6237,7 @@ R"CHIM(
         return true;
     }
 
-    static bool HasPendingConfirmationPayload() {
+    bool HasPendingConfirmationPayload() {
         std::lock_guard<std::mutex> lock(g_confirmationMutex);
         return !g_confirmationPayload.empty();
     }
@@ -6250,10 +6251,21 @@ R"CHIM(
         }
     }
 
-    static void ResolveConfirmation(bool accepted) {
-        ConfirmationCallback callback;
+    static void ResolveConfirmation(const std::string& command) {
+        std::function<void(std::string)> callback;
+        auto answer = command;
         {
             std::lock_guard<std::mutex> lock(g_confirmationMutex);
+            if (g_rollbackConfirmation) {
+                // Unversioned commands from an older view may dismiss, never delete or pin.
+                const auto suffix = "|" + std::to_string(g_confirmationRequestId);
+                if (command == "keep" + suffix) answer = "keep";
+                else if (command == "delete" + suffix) answer = "delete";
+                else if (command == "later" + suffix || command.find('|') == std::string::npos) answer = "later";
+                else return;
+            } else if (command.find('|') != std::string::npos) {
+                return;
+            }
             callback = std::move(g_confirmationCallback);
             g_confirmationCallback = nullptr;
             g_confirmationPayload.clear();
@@ -6268,7 +6280,9 @@ R"CHIM(
         g_confirmationVisible.store(false);
 
         if (callback) {
-            callback(accepted);
+            callback(answer);
+            // Another load notice may have arrived while this modal owned focus.
+            if (auto* tasks = SKSE::GetTaskInterface()) tasks->AddTask([]() { HTTPManager::ShowPlaythroughNotices(); });
         }
     }
 
@@ -6280,10 +6294,9 @@ R"CHIM(
         std::string cmd(argument);
         logger::debug("[PrismaUIBridge] Received confirmation command: {}", cmd);
 
-        if (cmd == "accept") {
-            ResolveConfirmation(true);
-        } else if (cmd == "cancel" || cmd == "close" || cmd == "escape") {
-            ResolveConfirmation(false);
+        if (cmd == "accept" || cmd == "cancel" || cmd == "close" || cmd == "escape" ||
+            cmd.starts_with("keep|") || cmd.starts_with("delete|") || cmd.starts_with("later|")) {
+            ResolveConfirmation(cmd);
         } else if (cmd == "dom_ready") {
             g_confirmationDomReady.store(true);
             if (HasPendingConfirmationPayload() && !g_confirmationVisible.load()) {
@@ -6294,9 +6307,9 @@ R"CHIM(
         }
     }
 
-    bool ShowConfirmation(const std::string& title, const std::string& message,
-                          const std::string& cancelLabel, const std::string& acceptLabel,
-                          ConfirmationCallback callback) {
+    static bool ShowConfirmationPanel(const std::string& title, const std::string& message,
+                                      const std::string& cancelLabel, const std::string& acceptLabel,
+                                      std::function<void(std::string)> callback, bool rollback) {
         if (!g_prismaUI) {
             logger::warn("[PrismaUIBridge] Cannot show confirmation - Prisma UI not initialized");
             return false;
@@ -6310,6 +6323,7 @@ R"CHIM(
         {
             std::lock_guard<std::mutex> lock(g_confirmationMutex);
             if (g_confirmationCallback) {
+                if (rollback || g_rollbackConfirmation) return false;
                 logger::warn("[PrismaUIBridge] Replacing active confirmation; dropping previous request");
                 g_confirmationCallback = nullptr;
                 g_confirmationPayload.clear();
@@ -6324,7 +6338,7 @@ R"CHIM(
         }
 
         json payload = {
-            {"id", ++g_confirmationRequestId},
+            {"rollback", rollback},
             {"title", title},
             {"message", message},
             {"cancelLabel", cancelLabel},
@@ -6333,6 +6347,8 @@ R"CHIM(
 
         {
             std::lock_guard<std::mutex> lock(g_confirmationMutex);
+            payload["id"] = ++g_confirmationRequestId;
+            g_rollbackConfirmation = rollback;
             g_confirmationCallback = std::move(callback);
             g_confirmationPayload = payload.dump();
         }
@@ -6357,6 +6373,31 @@ R"CHIM(
         }
 
         return true;
+    }
+
+    bool ShowConfirmation(const std::string& title, const std::string& message,
+                          const std::string& cancelLabel, const std::string& acceptLabel,
+                          ConfirmationCallback callback) {
+        if (!callback) return false;
+        return ShowConfirmationPanel(title, message, cancelLabel, acceptLabel,
+            [callback = std::move(callback)](const std::string& answer) { callback(answer == "accept"); }, false);
+    }
+
+    void DismissRollbackConfirmation() {
+        std::uint64_t id;
+        {
+            std::lock_guard<std::mutex> lock(g_confirmationMutex);
+            if (!g_rollbackConfirmation || !g_confirmationCallback) return;
+            id = g_confirmationRequestId;
+        }
+        ResolveConfirmation("later|" + std::to_string(id));
+    }
+
+    bool ShowRollbackConfirmation(std::function<void(std::string)> callback) {
+        return ShowConfirmationPanel("History Recovery",
+            "Keep History restores later conversations and diary entries so NPCs can remember them. "
+            "Your Skyrim save stays the same. Decide Later keeps a separate copy.",
+            "Decide Later", "Keep History", std::move(callback), true);
     }
 
     struct ChatboxNearbyAgent {

@@ -89,6 +89,7 @@ body {
 
 .confirmation-actions {
     display: flex;
+    flex-wrap: wrap;
     justify-content: flex-end;
     gap: 10px;
     padding: 12px 16px 16px;
@@ -123,6 +124,10 @@ body {
 .confirmation-button-accept {
     border-color: rgba(242, 124, 17, 0.64);
     background: rgba(242, 124, 17, 0.82);
+}
+
+.confirmation-button[data-danger] {
+    background: #992e29;
 }
 
 .confirmation-button-accept:hover {

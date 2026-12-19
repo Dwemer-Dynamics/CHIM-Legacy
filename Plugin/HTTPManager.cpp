@@ -44,16 +44,53 @@ using json = nlohmann::json;
 
 namespace logger = SKSE::log;
 
+// Send only a deliberate decision from the same load. Dismissal leaves the copy alone.
+static void AnswerRecovery(std::uint64_t epoch, const std::string& ticket, const std::string& answer) {
+    if (!PlaythroughSession::Allowed(epoch) || (answer != "keep" && answer != "delete")) return;
+    try {
+        ThreadPool::getInstance().enqueue("HTTPGameData", [epoch, ticket, answer]() {
+            if (!PlaythroughSession::Allowed(epoch)) return;
+            json request = {{"ticket", ticket}, {"decision", answer}};
+            if (answer == "delete") request["confirmation"] = "Delete";
+            const auto result = HTTPManager::postGameDataJson("playthrough_recovery.php", request, 10000);
+            const bool ok = result.is_object() && result.contains("ok") && result["ok"] == true &&
+                result.contains("decision") && result["decision"] == answer &&
+                (answer != "keep" || (result.contains("restored") && result["restored"] == true));
+            logger::info("[Playthrough] Recovery decision {} confirmed={}", answer, ok);
+            if (auto* tasks = SKSE::GetTaskInterface()) tasks->AddTask([epoch, answer, ok]() {
+                if (!PlaythroughSession::Allowed(epoch)) return;
+                if (!ok) RE::DebugNotification("[CHIM] Could not confirm your choice. Check Playthrough Saves.");
+                else if (answer == "keep") RE::DebugNotification("[CHIM] History restored and recovery copy protected.");
+                else RE::DebugNotification("[CHIM] Recovery copy deleted.");
+            });
+        }, "PlaythroughRecovery", std::chrono::seconds(15));
+    } catch (const std::exception& error) {
+        logger::warn("[Playthrough] Could not queue recovery decision: {}", error.what());
+        RE::DebugNotification("[CHIM] Could not send your choice. Check Playthrough Saves.");
+    }
+}
+
 // Reuse Skyrim's HUD and menu events; a loading screen leaves the message queued.
 void HTTPManager::ShowPlaythroughNotices() {
     auto* ui = RE::UI::GetSingleton();
     if (!ui || !RE::PlayerCharacter::GetSingleton() || ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME) || ui->IsMenuOpen(RE::MainMenu::MENU_NAME)) return;
     PlaythroughNotices::Notice notice;
-    while (PlaythroughNotices::Take(notice)) RE::DebugNotification(("[CHIM] " + notice.text).c_str());
+    while (PlaythroughNotices::Take(notice, PrismaUIBridge::HasPendingConfirmationPayload())) {
+        if (!notice.recovery.empty()) {
+            if (!PlaythroughSession::Allowed(notice.epoch)) continue;
+            if (PrismaUIBridge::ShowRollbackConfirmation([epoch = notice.epoch, ticket = notice.recovery](std::string answer) {
+                    AnswerRecovery(epoch, ticket, answer);
+                })) {
+                logger::info("[Playthrough] Recovery prompt offered for load {}", notice.epoch);
+                continue;
+            }
+        }
+        RE::DebugNotification(("[CHIM] " + notice.text).c_str());
+    }
 }
 
 static void QueuePlaythroughNotices(const std::string& headers) {
-    if (PlaythroughNotices::AcceptHeaders(headers)) {
+    if (PlaythroughNotices::AcceptHeaders(headers, PlaythroughSession::Context())) {
         if (auto* tasks = SKSE::GetTaskInterface()) tasks->AddTask([]() { HTTPManager::ShowPlaythroughNotices(); });
     }
 }
@@ -600,7 +637,7 @@ namespace HTTPManager {
                             Conf::getInstance().getPath(), msg, md5(listener,true), Conf::getInstance().getServer());
         }
 
-        httpRealRequest.insert(httpRealRequest.find("\r\n") + 2, PlaythroughSession::Header(loadEpoch));
+        httpRealRequest.insert(httpRealRequest.find("\r\n") + 2, PlaythroughSession::Header(loadEpoch) + "X-CHIM-Recovery-Prompt: 2\r\n");
         httpRealRequest.insert(httpRealRequest.find("\r\n") + 2, std::format("X-CHIM-Generation: {}\r\n", interactionGeneration));
         if (!allowInteraction) httpRealRequest.insert(httpRealRequest.find("\r\n") + 2, "X-CHIM-Passive: 1\r\n");
         if (!msg) {
@@ -901,7 +938,7 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
             std::format("GET /{0}?DATA={1}&profile={2}&director_generation={4} HTTP/1.1\r\nHost: {3}\r\nConnection: close\r\n\r\n", destination,
                         msg, md5(speaker,true), Conf::getInstance().getServer(), directorGeneration);
 
-        httpRealRequest.insert(httpRealRequest.find("\r\n") + 2, PlaythroughSession::Header(loadEpoch));
+        httpRealRequest.insert(httpRealRequest.find("\r\n") + 2, PlaythroughSession::Header(loadEpoch) + "X-CHIM-Recovery-Prompt: 2\r\n");
         httpRealRequest.insert(httpRealRequest.find("\r\n") + 2, std::format("X-CHIM-Generation: {}\r\n", interactionGeneration));
         iResult = send(rawSocket, httpRealRequest.c_str(), httpRealRequest.size(), 0);
         if (iResult == SOCKET_ERROR) {
