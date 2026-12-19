@@ -343,6 +343,9 @@ namespace PrismaUIBridge {
     bool ShowConfirmation(const std::string& title, const std::string& message,
                           const std::string& cancelLabel, const std::string& acceptLabel,
                           ConfirmationCallback callback);
+    bool HasPendingConfirmationPayload();
+    void DismissRollbackConfirmation();
+    bool ShowRollbackConfirmation(std::function<void(std::string)> callback);
 
     // Monotonic token used to invalidate late dialogue responses after a hard stop
     std::uint64_t GetDialogueStopGeneration();

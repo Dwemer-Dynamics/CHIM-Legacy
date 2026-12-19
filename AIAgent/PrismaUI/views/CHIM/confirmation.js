@@ -7,6 +7,9 @@
     var cancelButton = document.getElementById('confirmation-cancel');
     var acceptButton = document.getElementById('confirmation-accept');
     var closeButton = document.getElementById('confirmation-close');
+    var deleteButton = document.getElementById('confirmation-delete');
+    var recovery = null;
+    var confirmingDelete = false;
     var resolved = false;
 
     function send(command) {
@@ -29,7 +32,13 @@
         }
         resolved = true;
         hideLocal();
-        send(command);
+        if (recovery) {
+            var action = 'later';
+            if (command === 'accept') action = confirmingDelete ? 'delete' : 'keep';
+            send(action + '|' + recovery.id);
+        } else {
+            send(command);
+        }
     }
 
     window.showChimConfirmation = function (jsonPayload) {
@@ -41,6 +50,10 @@
         }
 
         resolved = false;
+        recovery = payload.rollback ? payload : null;
+        confirmingDelete = false;
+        deleteButton.hidden = !recovery;
+        acceptButton.removeAttribute('data-danger');
         title.textContent = payload.title || 'Confirm Action';
         message.textContent = payload.message || '';
         cancelButton.textContent = payload.cancelLabel || 'Cancel';
@@ -48,11 +61,27 @@
 
         root.classList.remove('hidden');
         window.setTimeout(function () {
-            acceptButton.focus();
+            (recovery ? cancelButton : acceptButton).focus();
         }, 0);
     };
 
+    deleteButton.addEventListener('click', function () {
+        if (!recovery || resolved || confirmingDelete) return;
+        confirmingDelete = true;
+        title.textContent = 'Delete recovery copy?';
+        message.textContent = 'This permanently deletes the separate copy of your later CHIM history. Your current playthrough stays unchanged.';
+        deleteButton.hidden = true;
+        cancelButton.textContent = 'Go Back';
+        acceptButton.textContent = 'Delete Copy';
+        acceptButton.setAttribute('data-danger', '');
+        cancelButton.focus();
+    });
+
     cancelButton.addEventListener('click', function () {
+        if (confirmingDelete) {
+            window.showChimConfirmation(JSON.stringify(recovery));
+            return;
+        }
         choose('cancel');
     });
 

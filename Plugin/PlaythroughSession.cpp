@@ -53,6 +53,7 @@ void BeginLoad() {
         character.clear();
         newCharacter = false;
     }
+    PrismaUIBridge::DismissRollbackConfirmation();
     PrismaUIBridge::BumpDialogueStopGeneration();
 }
 std::string Character(bool createIfMissing) {
