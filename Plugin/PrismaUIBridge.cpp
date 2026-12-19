@@ -6395,8 +6395,8 @@ R"CHIM(
 
     bool ShowRollbackConfirmation(std::function<void(std::string)> callback) {
         return ShowConfirmationPanel("History Recovery",
-            "You loaded an older save. CHIM saved the later history in a separate copy. "
-            "Your current game follows the save you loaded. Keep this copy or delete it?",
+            "Keep History restores later conversations and diary entries so NPCs can remember them. "
+            "Your Skyrim save stays the same. Decide Later keeps a separate copy.",
             "Decide Later", "Keep History", std::move(callback), true);
     }
 
