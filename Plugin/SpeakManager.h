@@ -359,5 +359,7 @@ public:
 };
 
 void ProcessVrVisemePumpOnGameThread(float deltaSeconds);
+void RestorePlaybackVoices(bool loadingGame);
+void QueuePlaybackVoiceCleanup(bool playbackEnded);
 
 #endif

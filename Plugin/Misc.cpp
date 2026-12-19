@@ -622,14 +622,11 @@ void InterruptNPC(RE::Actor* actor, AIAgent* agent) {
         if (agent) agent->setOnScene(true);
     }
 
-    // Mark agent to restore voic eand states
+    // A request can fail before playback. Only interrupt the current dialogue here.
     if (agent) {
         agent->setClean(false);
         agent->setRestored(false);
     }
-
-    // Clears voicetype. NPC will stop talking
-    actor->GetActorBase()->voiceType = NullVoiceType->As<RE::BGSVoiceType>();
 
     if (resetMouth) {
         auto callback = RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor>();
