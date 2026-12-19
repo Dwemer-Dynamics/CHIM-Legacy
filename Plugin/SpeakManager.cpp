@@ -1382,6 +1382,101 @@ struct SpeechPlaybackTrace {
     }
 };
 
+namespace {
+    // Voice types belong to the base NPC, which multiple speaker references can share.
+    struct MutedVoice {
+        RE::FormID original;
+        RE::FormID temporary;
+        std::vector<std::weak_ptr<void>> lines;
+    };
+
+    // Accessed only by game-thread tasks and the game-load callbacks.
+    std::unordered_map<RE::FormID, MutedVoice> mutedVoices;
+    std::atomic_bool hasMutedVoices{false};
+}
+
+void RestorePlaybackVoices(bool loadingGame)
+{
+    std::erase_if(mutedVoices, [loadingGame](auto& entry) {
+        auto& [baseID, voice] = entry;
+        std::erase_if(voice.lines, [](const auto& line) { return line.expired(); });
+        if (!loadingGame && !voice.lines.empty()) return false;
+
+        auto* base = RE::TESForm::LookupByID<RE::TESNPC>(baseID);
+        if (base && base->voiceType && base->voiceType->GetFormID() == voice.temporary) {
+            if (auto* original = RE::TESForm::LookupByID<RE::BGSVoiceType>(voice.original)) {
+                base->voiceType = original;
+                logger::debug("[Speech] Restored base {:08X} voice {:08X}", baseID, voice.original);
+            }
+        }
+        return true;
+    });
+    hasMutedVoices = !mutedVoices.empty();
+}
+
+// The regular maintenance pass can retry cleanup if a queued task was discarded.
+void QueuePlaybackVoiceCleanup(bool playbackEnded)
+{
+    if (playbackEnded || hasMutedVoices) {
+        if (auto* tasks = SKSE::GetTaskInterface()) {
+            tasks->AddTask([] { RestorePlaybackVoices(false); });
+        }
+    }
+}
+
+namespace {
+    // Never mute while waiting for a response or downloading audio. A late start
+    // task must not mute a speaker whose playback has already ended.
+    class PlaybackVoice {
+    public:
+        PlaybackVoice(RE::Actor* speaker, std::uint64_t generation)
+        {
+            auto* tasks = SKSE::GetTaskInterface();
+            if (!speaker || !tasks || speaker->IsPlayerRef()) return;
+
+            line = std::make_shared<Line>();
+            tasks->AddTask([handle = speaker->GetHandle(), generation, active = std::weak_ptr<void>(line)] {
+                if (active.expired() || generation != PrismaUIBridge::GetDialogueStopGeneration()) return;
+                auto actor = handle.get();
+                auto* base = actor ? actor->GetActorBase() : nullptr;
+                auto* mute = NullVoiceType ? NullVoiceType->As<RE::BGSVoiceType>() : nullptr;
+                if (!base || !base->voiceType || !mute) return;
+
+                const auto id = base->GetFormID();
+                if (base->voiceType != mute) {
+                    // Only replace a voice we can resolve again. An external voice change
+                    // becomes the new restore target without dropping other active lines.
+                    const auto original = base->voiceType->GetFormID();
+                    if (RE::TESForm::LookupByID<RE::TESNPC>(id) != base ||
+                        RE::TESForm::LookupByID<RE::BGSVoiceType>(original) != base->voiceType) return;
+
+                    auto& voice = mutedVoices[id];
+                    voice.original = original;
+                    voice.temporary = mute->GetFormID();
+                    voice.lines.push_back(active);
+                    hasMutedVoices = true;
+                    logger::debug("[Speech] Muting actor {:08X} base {:08X} voice {:08X} -> {:08X}",
+                                  actor->GetFormID(), id, original, voice.temporary);
+                    base->voiceType = mute;
+                } else if (auto it = mutedVoices.find(id); it != mutedVoices.end()) {
+                    it->second.lines.push_back(active);
+                }
+            });
+        }
+
+        ~PlaybackVoice()
+        {
+            if (!line) return;
+            line.reset();
+            QueuePlaybackVoiceCleanup(true);
+        }
+
+    private:
+        struct Line {};
+        std::shared_ptr<Line> line;
+    };
+}
+
 int DownloadAndPlay(std::string text, float preclip, float postclip, std::string speaker, std::string phonetic = "",
                     float volumeBoost = 1.0f, float forcedDuration = -1, bool applyMuffleFilter = false,
                     const std::string& cacheKey = "", std::uint64_t queuedGeneration = 0,
@@ -1737,6 +1832,7 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
     if (!ChimInteraction::Enabled() || interactionGeneration != PrismaUIBridge::GetDialogueStopGeneration()) {
         trace.stage = "cancelled"; trace.reason = "superseded"; return 2;
     }
+    PlaybackVoice voice(isHeadVoice ? nullptr : speakerActorPointer, interactionGeneration);
     if (am.LoadWAV(reinterpret_cast<BYTE*>(buffer), localContentLength)) {
         const auto facialReason = facialLine.Prepare(buffer, localContentLength, text.c_str(), expression);
         reportFacial("prepare", facialReason);
@@ -2325,9 +2421,7 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
             }
         }
 
-        // Mark last time talk, so we don't restore actor voice (previously was updated only at the end of the process,
-        // causing issues with voice restoration when speech is still being played, so NPC will mix AI speech and
-        // vanilla speech)
+        // Keep package and animation maintenance out of active speech.
         if (currentActor) {
             currentActor->SetLastTimeTalk();
             // logger::info("Updated last time talk for actor {}", currentActor->getCurrentAnimation());
@@ -3417,11 +3511,6 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
 
             if (agent) {
                 agent->setTalking(true);
-
-                // npcAgent->getActor()->Decapitate();
-                if (!agent->isNarrator()) {
-                    npc->GetActorBase()->voiceType = NullVoiceType->As<RE::BGSVoiceType>();
-                }
             }
 
             auto* sm = RE::SubtitleManager::GetSingleton();
@@ -3580,11 +3669,6 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
                     ;
                 }
             }
-
-            // Reset current speech. Too agressive.
-            // agent->getActor()->PauseCurrentDialogue();
-            // agent->getActor()->GetActorBase()->voiceType = NullVoiceType->As<RE::BGSVoiceType>();
-            // agent->getActor()->SetSpeakingDone(true);
 
             // Start playback
 

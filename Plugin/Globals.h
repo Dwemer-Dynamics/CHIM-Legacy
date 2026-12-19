@@ -466,11 +466,6 @@ public:
         return available;
     }
 
-    void setOriginalVoice(RE::BGSVoiceType* o) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        originalVoice = o;
-    }
-
     void increaseFarAwayCounter() {
         std::lock_guard<std::mutex> lock(mutex_);
         farAwayCounter++;
@@ -530,11 +525,6 @@ public:
         forgetCleanCounter++;
     }
 
-
-    RE::BGSVoiceType* getOriginalVoice() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return originalVoice;
-    }
 
     void overrideActorName(std::string newName) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -657,7 +647,6 @@ private:
     bool needsVoiceSample = false;
     std::string voiceSamplePath;
 
-    RE::BGSVoiceType* originalVoice;
     RE::TESObjectREFR* currentTarget;
     RE::FormID formID;
     std::string currentCommand;

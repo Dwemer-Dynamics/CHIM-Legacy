@@ -2816,6 +2816,7 @@ private:
                     // cheap auto-add below stays responsive so NPC detection does not depend on this pass.
                     if (maintenanceNow - lastAgentMaintenanceAt >= std::chrono::seconds(MAINTENANCE_TIMEOUT)) {
                         lastAgentMaintenanceAt = maintenanceNow;
+                        QueuePlaybackVoiceCleanup(false);
                         ranAgentMaintenance = true;
                         AIAgentManager& aiam = AIAgentManager::getInstance();
                         std::string beings = InspectManagedAgents(RE::PlayerCharacter::GetSingleton(), 15000, ",",
@@ -3069,13 +3070,6 @@ private:
                                             }
                                             agent->resetForgetCleanCounter();  // 1,0.14 Forget about this actor
                                             // agent->getActor()->EndDialogue(); // 1.0.13
-                                            if (agent->getOriginalVoice() != nullptr) {
-                                                agent->getActor()->GetActorBase()->voiceType = agent->getOriginalVoice();
-                                            }
-
-                                            logger::info("[CLEANER] Clean: Restoring voice for {} {:#x} ",
-                                                         npc->GetDisplayFullName(), agent->getOriginalVoice()->formID);
-
                                         } else {  // Actor not present
 
                                             agent->increaseForgetCleanCounter();
@@ -3091,13 +3085,7 @@ private:
                                                 if (actorByForm) {
                                                     auto actor = actorByForm->As<RE::Actor>();
                                                     if (actor) {
-                                                        if (agent->getOriginalVoice() != nullptr) {
-                                                            logger::info("[CLEANER] Dirty: Restoring voice for {} {:#x} ",
-                                                                         actor->GetDisplayFullName(),
-                                                                         agent->getOriginalVoice()->formID);
-                                                            actor->GetActorBase()->voiceType = agent->getOriginalVoice();
-                                                            actor->AllowPCDialogue(true);
-                                                        }
+                                                        actor->AllowPCDialogue(true);
                                                     }
                                                 }
 
@@ -4197,12 +4185,6 @@ namespace ProcessorSerialization {
                             auto agent = aiam.createAgent();
                             agent->setActor(actor);
                             agent->setAvailable(true);
-                            if (actor->GetActorBase()->voiceType) {
-                                agent->setOriginalVoice(actor->GetActorBase()->voiceType);
-                                logger::debug("Actor {} , storing original voice {:08X}", agent->getActorName(),
-                                              actor->GetActorBase()->voiceType->GetFormID());
-                            }
-
                             agent->setManuallyAdded(true);
                             aiam.addAgent(agent);
 
@@ -6011,7 +5993,6 @@ OnSaveGame{
         agent->setActor(narrator);
         agent->setAvailable(true);
         agent->setNarrator(true);
-        agent->setOriginalVoice(narrator->GetActorBase()->voiceType);
         agent->overrideActorName(NARRATOR_NAME);
         logger::info("Narrator initialized for {}", narrator->GetDisplayFullName());
         aiam.addAgent(agent);
@@ -7940,7 +7921,6 @@ OnLoadedGame {
         agent->setActor(narrator);
         agent->setAvailable(true);
         agent->setNarrator(true);
-        agent->setOriginalVoice(narrator->GetActorBase()->voiceType);
         agent->overrideActorName(NARRATOR_NAME);
         logger::info("Narrator initialized for {}", narrator->GetDisplayFullName());
         aiam.addAgent(agent);
@@ -8148,6 +8128,7 @@ OnLoadedGame {
 
 OnLoadingGame {
     PlaythroughSession::BeginLoad();
+    RestorePlaybackVoices(true);
     PrismaUIBridge::SetChatboxBackgroundLifeReady();
     logger::info("OnLoadingGame");
     SpatialAwareness::ResetDoorStates();
@@ -8185,6 +8166,7 @@ OnLoadingGame {
 
 OnNewGame {
     PlaythroughSession::BeginLoad();
+    RestorePlaybackVoices(true);
     PrismaUIBridge::SetChatboxBackgroundLifeReady();
     PlaythroughSession::Character();
     PlaythroughSession::Connect([]() {
@@ -8250,7 +8232,6 @@ OnNewGame {
     agent->setActor(narrator);
     agent->setAvailable(true);
     agent->setNarrator(true);
-    agent->setOriginalVoice(narrator->GetActorBase()->voiceType);
     agent->overrideActorName(NARRATOR_NAME);
     aiam.setPlayerName("Prisoner");
     logger::info("Narrator initialized for {}", narrator->GetDisplayFullName());

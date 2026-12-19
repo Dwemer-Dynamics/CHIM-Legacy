@@ -1138,7 +1138,6 @@ int setDrivenByAIReal(RE::ObjectRefHandle targetObject, bool salutation, bool wa
                         std::string s("[CHIM] ");
                         s.append(targetActor->GetDisplayFullName());
                         s.append(" was already active. Removing from CHIM.");
-                        targetActor->GetActorBase()->voiceType = already->getOriginalVoice();
                         aiam.deleteAgent(already);
                         if (warn) RE::DebugNotification(s.c_str());
 
@@ -1159,7 +1158,6 @@ int setDrivenByAIReal(RE::ObjectRefHandle targetObject, bool salutation, bool wa
                     agent->setClean(false);
                     agent->setRestored(true);
                     agent->setManuallyAdded(isManualAdd);
-                    agent->setOriginalVoice(targetActor->GetActorBase()->voiceType);
                     aiam.addAgent(agent);
 
                     std::string category;
@@ -1438,7 +1436,6 @@ int setDrivenByAIReal(RE::ObjectRefHandle targetObject, bool salutation, bool wa
                     }
                     
                     targetActor->EndDialogue();
-                    targetActor->GetActorBase()->voiceType = NullVoiceType->As<RE::BGSVoiceType>();
                     
 
                     auto callback = RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor>();
@@ -3031,11 +3028,6 @@ int Papyrus::removeAgentByName(RE::BSScript::Internal::VirtualMachine* a_vm, RE:
     auto already = aiam.getAgentByName(name);
 
     if (already) {
-        auto actor = already->getActor();
-        if (actor) {
-            logger::info("About to restore voice for {}", name);
-            actor->GetActorBase()->voiceType = already->getOriginalVoice();
-        }
         aiam.deleteAgent(already);
     }
     std::string action;
@@ -3770,7 +3762,6 @@ int Papyrus::testRemoveAll(RE::BSScript::IVirtualMachine* a_vm, RE::VMStackID a_
     agent->setActor(narrator);
     agent->setAvailable(true);
     agent->setNarrator(true);
-    agent->setOriginalVoice(narrator->GetActorBase()->voiceType);
     agent->overrideActorName(NARRATOR_NAME);
     logger::info("Narrator initialized for {}", narrator->GetDisplayFullName());
     aiam.addAgent(agent);
