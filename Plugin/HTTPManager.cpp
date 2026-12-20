@@ -979,6 +979,7 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
         RE::Actor* npc = nullptr;
         std::string targetFollower;
         std::size_t streamedLineCount = 0;
+        std::unordered_map<RE::FormID, std::shared_ptr<DialogueHold::Reply>> speakerReplies;
         std::string closeReason = "unknown";
 
         char buffer[BUFFER_SIZE];
@@ -1145,6 +1146,11 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
                         lineIntent.automatic = PlayerConversationRoutingPolicy::ShouldCheckAutomaticEligibility(
                             decodedMsg, eligibility, lineIntent.speaker == requestedActor);
                         if (lineIntent.speaker != intent.speaker || lineIntent.automatic) lineIntent.allowedMenu = 0;
+                        if (lineParts[1] == "ScriptQueue" && lineIntent.speaker && !IsPlayerStreamActor(responseActorName)) {
+                            auto& reply = speakerReplies[lineIntent.speaker];
+                            if (!reply) reply = std::make_shared<DialogueHold::Reply>();
+                            lineIntent.reply = reply;
+                        }
                         spgResponse.decodeAndEnqueue(line.c_str(), rechatDepth > 0, lineIntent);
                         streamedLineCount++;
 

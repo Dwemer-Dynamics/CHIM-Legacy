@@ -23,6 +23,13 @@
 // Track last event type for narration detection
 extern std::string lastEventType;
 
+// One per stream and speaker. Only the speech queue accesses these fields, under its mutex.
+struct DialogueHold::Reply {
+    RE::ActorHandle heldSpeaker;
+    std::chrono::steady_clock::time_point deadline{};
+    bool cancelled = false;
+};
+
 struct ScriptLine {
     std::string subtitle;
     std::string expression;
@@ -312,7 +319,7 @@ public:
 
     // Method to dequeue the first item from the queue
     void dequeueFirstItem();
-    bool dropMatchingHeadItem(const ScriptLine& expectedLine);
+    bool dropMatchingHeadItem(const ScriptLine& expectedLine, bool cancelReply = false);
 
     // Check if queue has items
     bool hasItems();

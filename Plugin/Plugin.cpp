@@ -2505,13 +2505,14 @@ private:
                                                     auto act = agentPtr->getActor();
                                                     if (act && act->AsActorState() && act->AsActorState()->IsUnconscious()) {
                                                         logger::info("[ProcessingThread] Skipping {} - unconscious (cannot speak)", agentPtr->getActorName());
-                                                        SpeakManager::getInstance().dequeueFirstItem();
+                                                        SpeakManager::getInstance().dropMatchingHeadItem(threadData, true);
                                                         return;
                                                     }
                                                     logger::info("[ProcessingThread] Processing agent: {}", agentPtr->getActorName());
                                                     SpeakManager::getInstance().process(agentPtr.get());
                                                     logger::debug("[ProcessingThread] Processed agent: {}", agentPtr->getActorName());
                                                 } else {
+                                                    if (threadData.held) SpeakManager::getInstance().dropMatchingHeadItem(threadData, true);
                                                     logger::warn("[ProcessingThread] Agent not available: {}", agentPtr->getActorName());
                                                 }
                                             } else {
@@ -2521,7 +2522,7 @@ private:
                                                 for (const auto& agent : agents) {
                                                     logger::debug("[ProcessingThread] - {}", agent->getActorName());
                                                 }
-                                                SpeakManager::getInstance().dequeueFirstItem();
+                                                SpeakManager::getInstance().dropMatchingHeadItem(threadData, true);
                                             }
                                         }
                                         logger::info("[ProcessingThread] Completed processing for actor: {}", threadData.actor);
