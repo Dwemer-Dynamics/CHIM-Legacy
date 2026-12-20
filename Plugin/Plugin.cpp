@@ -61,8 +61,8 @@
 
 using json = nlohmann::json;
 
-#define PLUGIN_VERSION "3.5.2"
-#define PLUGIN_RELEASE_DATE "2026-12-16"
+#define PLUGIN_VERSION "3.5.3"
+#define PLUGIN_RELEASE_DATE "2026-12-20"
 
 const char* GetPluginVersion()
 {
