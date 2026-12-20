@@ -233,10 +233,13 @@ namespace PrismaUIBridge {
     static std::atomic<bool> g_confirmationDomReady{false};
     static std::atomic<bool> g_confirmationVisible{false};
     static std::mutex g_confirmationMutex;
+    // Serialize showing and dismissing the view. A ready callback can reenter presentation.
+    static std::recursive_mutex g_confirmationViewMutex;
     static std::function<void(std::string)> g_confirmationCallback;
     static bool g_rollbackConfirmation = false;
     static std::string g_confirmationPayload;
     static std::uint64_t g_confirmationRequestId = 0;
+    static std::atomic<std::uint64_t> g_recoveryKeyboardRequest{0};
     
     // AI View target state
     static std::string g_lastAIViewTarget = "";
@@ -5792,7 +5795,12 @@ R"CHIM(
                 g_debuggerCreated.store(false);
             }
 
+            std::lock_guard viewLock(g_confirmationViewMutex);
+            g_recoveryKeyboardRequest.store(0);
             if (g_confirmationCreated.load()) {
+                if (g_prismaUI->HasFocus(g_confirmationView)) {
+                    g_prismaUI->Unfocus(g_confirmationView);
+                }
                 g_prismaUI->Destroy(g_confirmationView);
                 g_confirmationView = 0;
                 g_confirmationCreated.store(false);
@@ -6178,6 +6186,8 @@ R"CHIM(
     }
 
     static bool PresentConfirmationPayload() {
+        std::lock_guard viewLock(g_confirmationViewMutex);
+        if (g_confirmationVisible.load()) return true;
         if (!g_prismaUI || !g_confirmationCreated.load() || !g_confirmationDomReady.load()) {
             return false;
         }
@@ -6188,9 +6198,13 @@ R"CHIM(
         }
 
         std::string payload;
+        std::uint64_t recoveryRequest = 0;
         {
             std::lock_guard<std::mutex> lock(g_confirmationMutex);
             payload = g_confirmationPayload;
+            if (g_rollbackConfirmation && REL::Module::GetRuntime() != REL::Module::Runtime::VR) {
+                recoveryRequest = g_confirmationRequestId;
+            }
         }
 
         if (payload.empty()) {
@@ -6233,8 +6247,60 @@ R"CHIM(
             logger::warn("[PrismaUIBridge] Failed to focus confirmation modal; leaving it visible because focus can fail on some Prisma builds");
         }
 
+        if (recoveryRequest != 0) {
+            std::lock_guard<std::mutex> lock(g_confirmationMutex);
+            if (g_confirmationRequestId == recoveryRequest && g_confirmationCallback) {
+                g_recoveryKeyboardRequest.store(recoveryRequest);
+            }
+        }
+
         logger::info("[PrismaUIBridge] Confirmation modal shown{}", focused ? "" : " without Prisma focus");
         return true;
+    }
+
+    // Sample keys on each rendered frame, including when the modal pauses the game
+    // or intercepts the keyboard before it reaches its web view.
+    void PollRecoveryConfirmationKeys() {
+        static std::uint64_t previousRequest = 0;
+        static unsigned previousKeys = 0;
+        const auto request = g_recoveryKeyboardRequest.load();
+        if (request == 0) {
+            previousRequest = 0;
+            return;
+        }
+
+        DWORD foregroundProcess = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
+        if (foregroundProcess != GetCurrentProcessId()) {
+            previousRequest = 0;
+            return;
+        }
+
+        constexpr unsigned tab = 1;
+        constexpr unsigned enter = 2;
+        constexpr unsigned escape = 4;
+        const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+        const unsigned keys = (down(VK_TAB) ? tab : 0u) |
+                              (down(VK_RETURN) ? enter : 0u) |
+                              (down(VK_ESCAPE) ? escape : 0u);
+        // Ignore keys held when the modal opens or the game regains focus.
+        const unsigned pressed = request == previousRequest ? keys & ~previousKeys : 0;
+        previousRequest = request;
+        previousKeys = keys;
+        if (!pressed) return;
+        std::unique_lock viewLock(g_confirmationViewMutex, std::try_to_lock);
+        if (!viewLock || request != g_recoveryKeyboardRequest.load() || !g_prismaUI) return;
+
+        // Handle one command per frame. Dismissal takes priority over activation.
+        const char* command = "enter";
+        if (pressed & escape) {
+            command = "escape";
+        } else if (pressed & tab) {
+            command = down(VK_SHIFT) ? "previous" : "next";
+        }
+        const auto jsCall = "window.onChimRecoveryKey && window.onChimRecoveryKey(" +
+                            std::to_string(request) + ", '" + command + "')";
+        g_prismaUI->Invoke(g_confirmationView, jsCall.c_str(), nullptr);
     }
 
     bool HasPendingConfirmationPayload() {
@@ -6252,6 +6318,7 @@ R"CHIM(
     }
 
     static void ResolveConfirmation(const std::string& command) {
+        std::unique_lock viewLock(g_confirmationViewMutex);
         std::function<void(std::string)> callback;
         auto answer = command;
         {
@@ -6266,6 +6333,8 @@ R"CHIM(
             } else if (command.find('|') != std::string::npos) {
                 return;
             }
+            if (!g_confirmationCallback) return;
+            g_recoveryKeyboardRequest.store(0);
             callback = std::move(g_confirmationCallback);
             g_confirmationCallback = nullptr;
             g_confirmationPayload.clear();
@@ -6278,6 +6347,7 @@ R"CHIM(
             g_prismaUI->Hide(g_confirmationView);
         }
         g_confirmationVisible.store(false);
+        viewLock.unlock();
 
         if (callback) {
             callback(answer);
@@ -6315,6 +6385,7 @@ R"CHIM(
             return false;
         }
 
+        std::lock_guard viewLock(g_confirmationViewMutex);
         if (!callback) {
             logger::warn("[PrismaUIBridge] Cannot show confirmation - callback missing");
             return false;
@@ -6339,6 +6410,7 @@ R"CHIM(
 
         json payload = {
             {"rollback", rollback},
+            {"nativeKeyboard", rollback && REL::Module::GetRuntime() != REL::Module::Runtime::VR},
             {"title", title},
             {"message", message},
             {"cancelLabel", cancelLabel},

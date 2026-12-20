@@ -23,8 +23,8 @@ namespace DialogueHold {
     };
 
     inline bool ShouldHold(const Intent& intent, bool safety, bool inScene, bool menuSpeaker,
-                           std::uint64_t session) {
-        return safety && ((intent.automatic && inScene) ||
+                           std::uint64_t session, bool closingDialogue = false) {
+        return safety && (closingDialogue || (intent.automatic && inScene) ||
                           (menuSpeaker && intent.allowedMenu != session));
     }
 }

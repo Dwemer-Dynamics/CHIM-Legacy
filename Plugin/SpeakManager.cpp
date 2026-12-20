@@ -1426,20 +1426,40 @@ void QueuePlaybackVoiceCleanup(bool playbackEnded)
 }
 
 namespace {
+    // The topic manager retains the closing line separately. Require an active
+    // voice timer so retained topic state cannot block later CHIM responses.
+    bool NativeDialogueClosing(RE::Actor* speaker, const RE::MenuTopicManager* topics)
+    {
+        if (!topics || topics->menuOpen || !topics->lastTopicInfo) return false;
+        const RE::ObjectRefHandle handle = speaker->GetHandle();
+        const auto& runtime = speaker->GetActorRuntimeData();
+        return topics->lastSpeaker == handle && runtime.currentProcess &&
+               runtime.voiceTimer > 0.0f && !speaker->QSpeakingDone();
+    }
+
     // Never mute while waiting for a response or downloading audio. A late start
     // task must not mute a speaker whose playback has already ended.
     class PlaybackVoice {
     public:
-        PlaybackVoice(RE::Actor* speaker, std::uint64_t generation)
+        PlaybackVoice(RE::Actor* speaker, std::uint64_t generation, const ScriptLine* guardedLine)
         {
             auto* tasks = SKSE::GetTaskInterface();
             if (!speaker || !tasks || speaker->IsPlayerRef()) return;
 
             line = std::make_shared<Line>();
-            tasks->AddTask([handle = speaker->GetHandle(), generation, active = std::weak_ptr<void>(line)] {
+            const auto allowedMenu = guardedLine ? guardedLine->intent.allowedMenu : 0;
+            tasks->AddTask([handle = speaker->GetHandle(), generation, allowedMenu,
+                            guarded = guardedLine != nullptr, active = std::weak_ptr<void>(line)] {
                 if (active.expired() || generation != PrismaUIBridge::GetDialogueStopGeneration()) return;
                 auto actor = handle.get();
-                auto* base = actor ? actor->GetActorBase() : nullptr;
+                if (!actor) return;
+                if (guarded && !AllowActorsOnScene) {
+                    const auto* topics = RE::MenuTopicManager::GetSingleton();
+                    if (NativeDialogueClosing(actor.get(), topics) ||
+                        (topics && topics->IsCurrentSpeaker(handle) &&
+                         allowedMenu != DialogueHold::menuSession.load())) return;
+                }
+                auto* base = actor->GetActorBase();
                 auto* mute = NullVoiceType ? NullVoiceType->As<RE::BGSVoiceType>() : nullptr;
                 if (!base || !base->voiceType || !mute) return;
 
@@ -1845,7 +1865,7 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
             return deferredPlayback;
         }
     }
-    PlaybackVoice voice(isHeadVoice ? nullptr : speakerActorPointer, interactionGeneration);
+    PlaybackVoice voice(isHeadVoice ? nullptr : speakerActorPointer, interactionGeneration, queuedLine);
     if (am.LoadWAV(reinterpret_cast<BYTE*>(buffer), localContentLength)) {
         const auto facialReason = facialLine.Prepare(buffer, localContentLength, text.c_str(), expression);
         reportFacial("prepare", facialReason);
@@ -2573,23 +2593,57 @@ void  SpeakManager::setLastUsedTime() {
     // logger::debug("[SpeakManager] Releasing mutex for setLastUsedTime");
 }
 
+namespace {
+    void SendSpeechAbort(const std::vector<std::string>& ids, const std::string& reason)
+    {
+        if (ids.empty()) return;
+        for (const auto& id : ids) SpeechTrace(id, "cancellation_requested", reason);
+        json abortData;
+        abortData["utterance_ids"] = ids;
+        abortData["reason"] = reason;
+        HTTPManager::log(std::format("_speech_abort|{}|{}|{}", getCurrentTimeMillis(), GetGameTimeStamp(), abortData.dump()));
+    }
+
+    bool ExpiredSpeech(const ScriptLine& line);
+}
+
+// Reserve each cancellation while holding the queue mutex. Stream replies
+// retain the IDs after their queued lines are gone.
+void SpeakManager::collectSpeechAbort(ScriptLine& line, std::vector<std::string>& ids)
+{
+    if (line.utteranceId.empty() || line.abortQueued ||
+        IsPlayerActorAlias(line.actor, AIAgentManager::getInstance())) return;
+    line.abortQueued = true;
+    if (line.utteranceId == currentPlaybackUtteranceId) currentPlaybackAbortQueued = true;
+    if (const auto& reply = line.intent.reply;
+        reply && !reply->abortedUtterances.insert(line.utteranceId).second) return;
+    if (std::find(ids.begin(), ids.end(), line.utteranceId) == ids.end()) {
+        ids.push_back(line.utteranceId);
+    }
+}
+
 // Leave active playback alone and discard only waiting dialogue and follow-up attempts.
 void SpeakManager::discardPendingInteraction() {
-    abortPendingUtterances("chim_off", false);
     cancelRechatChain();
-    std::lock_guard lock(mtx);
-    while (!scriptQueue.empty()) {
-        if (auto& reply = scriptQueue.front().intent.reply) reply->cancelled = true;
-        SpeechTrace(scriptQueue.front().utteranceId, "queue_removed", "interaction_disabled");
-        scriptQueue.pop_front();
+    std::vector<std::string> ids;
+    {
+        std::lock_guard lock(mtx);
+        while (!scriptQueue.empty()) {
+            auto& front = scriptQueue.front();
+            if (auto& reply = front.intent.reply) reply->cancelled = true;
+            collectSpeechAbort(front, ids);
+            SpeechTrace(front.utteranceId, "queue_removed", "interaction_disabled");
+            scriptQueue.pop_front();
+        }
     }
+    SendSpeechAbort(ids, "chim_off");
 }
 
 void SpeakManager::insertInQueue(const ScriptLine& scriptLine) {
     if (ItemInteraction::HoldReaction(scriptLine))
         return;
     // logger::debug("[SpeakManager] Attempting to acquire mutex for insertInQueue");
-    std::lock_guard<std::mutex> lock(mtx);
+    std::unique_lock<std::mutex> lock(mtx);
     AIAgentManager& aiam = AIAgentManager::getInstance();
     // logger::debug("[SpeakManager] Mutex acquired for insertInQueue");
     // Trim whitespace from actor name before queueing
@@ -2621,6 +2675,14 @@ void SpeakManager::insertInQueue(const ScriptLine& scriptLine) {
     SpeechTrace(trimmedLine.utteranceId, "received");
     if (!ChimInteraction::Enabled()) {
         SpeechTrace(trimmedLine.utteranceId, "skipped", "interaction_disabled");
+        const auto& reply = trimmedLine.intent.reply;
+        if (reply && (reply->heldSpeaker || reply->cancelled)) {
+            reply->cancelled = true;
+            std::vector<std::string> ids;
+            collectSpeechAbort(trimmedLine, ids);
+            lock.unlock();
+            SendSpeechAbort(ids, "chim_off");
+        }
         return;
     }
     trimmedLine.traceQueuedAt = std::chrono::steady_clock::now();
@@ -2640,8 +2702,13 @@ void SpeakManager::insertInQueue(const ScriptLine& scriptLine) {
         return;
     }
     if (const auto& reply = trimmedLine.intent.reply) {
-        if (reply->cancelled) {
+        if (reply->cancelled || (reply->heldSpeaker && ExpiredSpeech(trimmedLine))) {
+            reply->cancelled = true;
             SpeechTrace(trimmedLine.utteranceId, "cancelled", "stale_dialogue");
+            std::vector<std::string> ids;
+            collectSpeechAbort(trimmedLine, ids);
+            lock.unlock();
+            SendSpeechAbort(ids, "stale_dialogue");
             return;
         }
         if (reply->heldSpeaker) {
@@ -2658,7 +2725,8 @@ namespace {
     bool NativeDialogueBusy(const ScriptLine& line, RE::Actor* speaker) {
         const auto* topics = RE::MenuTopicManager::GetSingleton();
         return DialogueHold::ShouldHold(line.intent, !AllowActorsOnScene, line.intent.automatic && speaker->GetCurrentScene(),
-            topics && topics->IsCurrentSpeaker(speaker->GetHandle()), DialogueHold::menuSession.load());
+            topics && topics->IsCurrentSpeaker(speaker->GetHandle()), DialogueHold::menuSession.load(),
+            NativeDialogueClosing(speaker, topics));
     }
 
     bool ExpiredSpeech(const ScriptLine& line) {
@@ -2679,17 +2747,24 @@ namespace {
 // Leave a protected line in the normal queue so all existing cancellation paths still own it.
 bool SpeakManager::deferIfBusy(ScriptLine& line, RE::Actor* speaker) {
     const bool busy = speaker && NativeDialogueBusy(line, speaker);
-    std::lock_guard lock(mtx);
+    std::unique_lock lock(mtx);
     if (scriptQueue.empty() || scriptQueue.front().queueId != line.queueId) return true;
 
     auto& front = scriptQueue.front();
+    const auto cancelFront = [&](const char* reason) {
+        if (front.intent.reply) front.intent.reply->cancelled = true;
+        SpeechTrace(front.utteranceId, "cancelled", reason);
+        std::vector<std::string> ids;
+        collectSpeechAbort(front, ids);
+        scriptQueue.pop_front();
+        lock.unlock();
+        SendSpeechAbort(ids, reason);
+    };
     if (!speaker || !speaker->Is3DLoaded() || speaker->IsDead() || !speaker->GetActorRuntimeData().currentProcess ||
         (line.intent.speaker && line.intent.speaker != speaker->GetFormID()) ||
         (line.held && line.heldSpeaker != speaker->GetHandle()) ||
         ((line.held || busy) && ExpiredSpeech(line))) {
-        if (line.intent.reply) line.intent.reply->cancelled = true;
-        SpeechTrace(line.utteranceId, "cancelled", "stale_dialogue");
-        scriptQueue.pop_front();
+        cancelFront("stale_dialogue");
         return true;
     }
     if (!busy) return false;
@@ -2701,9 +2776,7 @@ bool SpeakManager::deferIfBusy(ScriptLine& line, RE::Actor* speaker) {
             if (queued.queueId != line.queueId) bytes += queued.audioSize;
         }
         if (bytes > 16 * 1024 * 1024) {
-            if (line.intent.reply) line.intent.reply->cancelled = true;
-            SpeechTrace(line.utteranceId, "cancelled", "held_audio_limit");
-            scriptQueue.pop_front();
+            cancelFront("held_audio_limit");
             return true;
         }
         front.audio = line.audio;
@@ -2727,20 +2800,19 @@ bool SpeakManager::deferIfBusy(ScriptLine& line, RE::Actor* speaker) {
 
 // Promote only the first runnable line. Never dispatch a waiting worker or reorder one speaker's sentences.
 ScriptLine SpeakManager::nextForDispatch() {
+    std::vector<std::string> ids;
+    bool blocked = false;
     {
         std::lock_guard lock(mtx);
         if (!isProcessing && !scriptQueue.empty() && scriptQueue.front().held) {
             std::unordered_set<std::string> waiting;
             for (auto it = scriptQueue.begin(); it != scriptQueue.end();) {
-                if (waiting.contains(it->actor)) {
-                    ++it;
-                    continue;
-                }
                 if (it->held) {
                     auto speaker = it->heldSpeaker.get();
                     if (!speaker || !speaker->Is3DLoaded() || speaker->IsDead() || ExpiredSpeech(*it)) {
                         if (it->intent.reply) it->intent.reply->cancelled = true;
                         SpeechTrace(it->utteranceId, "cancelled", "stale_dialogue");
+                        collectSpeechAbort(*it, ids);
                         it = scriptQueue.erase(it);
                         continue;
                     }
@@ -2750,14 +2822,18 @@ ScriptLine SpeakManager::nextForDispatch() {
                         continue;
                     }
                 }
+                if (waiting.contains(it->actor)) {
+                    ++it;
+                    continue;
+                }
                 std::rotate(scriptQueue.begin(), it, std::next(it));
                 break;
             }
-            if (!scriptQueue.empty() && waiting.contains(scriptQueue.front().actor)) {
-                return ScriptLine("", "", "", "", "", "");
-            }
+            blocked = !scriptQueue.empty() && waiting.contains(scriptQueue.front().actor);
         }
     }
+    SendSpeechAbort(ids, "stale_dialogue");
+    if (blocked) return ScriptLine("", "", "", "", "", "");
     return getFirstItem();
 }
 
@@ -2853,13 +2929,13 @@ void SpeakManager::dequeueFirstItem() {
 }
 
 bool SpeakManager::dropMatchingHeadItem(const ScriptLine& expectedLine, bool cancelReply) {
-    std::lock_guard<std::mutex> lock(mtx);
+    std::unique_lock<std::mutex> lock(mtx);
 
     if (scriptQueue.empty()) {
         return false;
     }
 
-    const auto& front = scriptQueue.front();
+    auto& front = scriptQueue.front();
     const bool matches =
         front.queueId == expectedLine.queueId &&
         front.actor == expectedLine.actor &&
@@ -2873,8 +2949,14 @@ bool SpeakManager::dropMatchingHeadItem(const ScriptLine& expectedLine, bool can
         return false;
     }
 
-    if (cancelReply && front.held && front.intent.reply) front.intent.reply->cancelled = true;
+    std::vector<std::string> ids;
+    if (cancelReply && front.held) {
+        if (front.intent.reply) front.intent.reply->cancelled = true;
+        collectSpeechAbort(front, ids);
+    }
     scriptQueue.pop_front();
+    lock.unlock();
+    SendSpeechAbort(ids, "stale_dialogue");
     return true;
 }
 
@@ -2916,36 +2998,19 @@ bool SpeakManager::shouldAbortPlaybackForSpeaker(const std::string& speakerName)
 }
 
 void SpeakManager::abortPendingUtterances(const std::string& reason, bool includeCurrentPlayback) {
-    std::vector<std::string> utteranceIds;
+    std::vector<std::string> ids;
     {
         std::lock_guard<std::mutex> lock(mtx);
-
-        if (includeCurrentPlayback && !currentPlaybackUtteranceConfirmed &&
+        for (auto& item : scriptQueue) {
+            collectSpeechAbort(item, ids);
+        }
+        if (includeCurrentPlayback && !currentPlaybackAbortQueued && !currentPlaybackUtteranceConfirmed &&
             !currentPlaybackUtteranceId.empty() && !IsPlayerActorAlias(currentPlaybackActor, AIAgentManager::getInstance())) {
-            utteranceIds.push_back(currentPlaybackUtteranceId);
-        }
-
-        std::deque<ScriptLine> queueCopy = scriptQueue;
-        while (!queueCopy.empty()) {
-            const auto& currentItem = queueCopy.front();
-            if (!currentItem.utteranceId.empty() &&
-                !IsPlayerActorAlias(currentItem.actor, AIAgentManager::getInstance()) &&
-                std::find(utteranceIds.begin(), utteranceIds.end(), currentItem.utteranceId) == utteranceIds.end()) {
-                utteranceIds.push_back(currentItem.utteranceId);
-            }
-            queueCopy.pop_front();
+            currentPlaybackAbortQueued = true;
+            ids.push_back(currentPlaybackUtteranceId);
         }
     }
-
-    if (utteranceIds.empty()) {
-        return;
-    }
-
-    for (const auto& id : utteranceIds) SpeechTrace(id, "cancellation_requested", reason);
-    json abortData;
-    abortData["utterance_ids"] = utteranceIds;
-    abortData["reason"] = reason;
-    HTTPManager::log(std::format("_speech_abort|{}|{}|{}", getCurrentTimeMillis(), GetGameTimeStamp(), abortData.dump()));
+    SendSpeechAbort(ids, reason);
 }
 
 void SpeakManager::deleteQueue(bool isActionCommand, bool keepOwnedPlayerSubtitle) {
@@ -2956,7 +3021,7 @@ void SpeakManager::deleteQueue(bool isActionCommand, bool keepOwnedPlayerSubtitl
         abortPendingUtterances("queue_cleared");
     }
     // logger::debug("[SpeakManager] Attempting to acquire mutex for deleteQueue");
-    std::lock_guard<std::mutex> lock(mtx);
+    std::unique_lock<std::mutex> lock(mtx);
     // logger::debug("[SpeakManager] Mutex acquired for deleteQueue");
     
     if (isActionCommand && PreserveQueueDuringAction) {
@@ -2969,18 +3034,23 @@ void SpeakManager::deleteQueue(bool isActionCommand, bool keepOwnedPlayerSubtitl
 
     // Temporary queue to hold items we want to keep
     std::deque<ScriptLine> tempQueue;
+    std::vector<std::string> ids;
+    std::vector<std::string> deleteEvents;
 
     while (!scriptQueue.empty()) {
         // Check if the current item should be deleted
-        const auto& currentItem = scriptQueue.front();
+        auto& currentItem = scriptQueue.front();
         if (IsPlayerActorAlias(currentItem.actor, AIAgentManager::getInstance())) {
             // Skip deleting and keep the item in the temporary queue
             tempQueue.push_back(currentItem);
         } else {
-            if (currentItem.held && currentItem.intent.reply) currentItem.intent.reply->cancelled = true;
+            if (currentItem.held) {
+                if (currentItem.intent.reply) currentItem.intent.reply->cancelled = true;
+                collectSpeechAbort(currentItem, ids);
+            }
             SpeechTrace(currentItem.utteranceId, "queue_removed", "queue_cleared");
             // Log and delete items that aren't from "Player"
-            HTTPManager::log(std::format("delete_event|{}|{}|{}: {}", getCurrentTimeMillis(), GetGameTimeStamp(),
+            deleteEvents.push_back(std::format("delete_event|{}|{}|{}: {}", getCurrentTimeMillis(), GetGameTimeStamp(),
                                          currentItem.actor, currentItem.subtitle));
         }
         // Remove the item from the original queue
@@ -3003,7 +3073,9 @@ void SpeakManager::deleteQueue(bool isActionCommand, bool keepOwnedPlayerSubtitl
     // 
     //setLastRechatter("");// 
 
-    // logger::debug("[SpeakManager] Releasing mutex for deleteQueue");
+    lock.unlock();
+    SendSpeechAbort(ids, "queue_cleared");
+    for (const auto& event : deleteEvents) HTTPManager::log(event);
 }
 
 void SpeakManager::deleteQueuedPlayerLines() {
@@ -3615,6 +3687,7 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
         {
             std::lock_guard<std::mutex> lock(mtx);
             currentPlaybackUtteranceId = scriptLine.utteranceId;
+            currentPlaybackAbortQueued = scriptLine.abortQueued;
             currentPlaybackActor = scriptLine.actor;
             currentPlaybackUtteranceConfirmed = false;
         }
