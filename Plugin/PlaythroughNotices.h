@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -7,7 +8,13 @@
 
 // Receives fixed server status codes on HTTP threads; the game thread drains HUD messages.
 namespace PlaythroughNotices {
-struct Notice { std::string id; std::string text; bool error = false; };
+struct Notice {
+    std::string id;
+    std::string text;
+    bool error = false;
+    std::string recovery;
+    std::uint64_t epoch = 0;
+};
 struct State {
     std::mutex mutex;
     std::map<std::string, int> seen;
@@ -16,7 +23,7 @@ struct State {
 };
 inline State& Get() { static State state; return state; }
 
-inline bool Accept(std::string value) {
+inline bool Accept(std::string value, std::string recovery, std::uint64_t epoch) {
     const auto first = value.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return false;
     value = value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
@@ -31,6 +38,10 @@ inline bool Accept(std::string value) {
     else if (status == "rollback_failed") { rank = 3; notice.error = true; notice.text = "Playthrough Save created, but rollback couldn't finish. Mod processing continues."; }
     else if (status == "resumed") { rank = 4; notice.text = "New Playthrough Save created."; }
     else return false;
+    if (!notice.error && recovery.size() == 32 && recovery.find_first_not_of("0123456789abcdef") == std::string::npos) {
+        notice.recovery = std::move(recovery);
+        notice.epoch = epoch;
+    }
     auto& state = Get();
     std::lock_guard<std::mutex> lock(state.mutex);
     auto found = state.seen.find(id);
@@ -47,16 +58,17 @@ inline bool Accept(std::string value) {
 }
 
 // Call only after the game's loading screen has closed, from its existing update loop.
-inline bool Take(Notice& notice) {
+inline bool Take(Notice& notice, bool confirmationPending) {
     auto& state = Get();
     std::lock_guard<std::mutex> lock(state.mutex);
-    if (state.pending.empty()) return false;
+    if (state.pending.empty() || (confirmationPending && !state.pending.front().recovery.empty())) return false;
     notice = state.pending.front(); state.pending.pop_front();
     return true;
 }
 
 // CHIM's socket transport exposes a raw HTTP header block instead of WinHTTP headers.
-inline bool AcceptHeaders(const std::string& headers) {
+inline bool AcceptHeaders(const std::string& headers, std::uint64_t epoch) {
+    std::string save, recovery;
     const auto end = headers.find("\r\n\r\n");
     const auto limit = end == std::string::npos ? headers.size() : end;
     std::size_t start = 0;
@@ -67,10 +79,14 @@ inline bool AcceptHeaders(const std::string& headers) {
         if (colon < lineEnd) {
             std::string name = headers.substr(start,colon-start);
             std::transform(name.begin(),name.end(),name.begin(),[](unsigned char c) { return c>='A' && c<='Z' ? static_cast<char>(c+32) : static_cast<char>(c); });
-            if (name == "x-playthrough-save") { return Accept(headers.substr(colon+1,lineEnd-colon-1)); }
+            if (name == "x-playthrough-save") save = headers.substr(colon+1,lineEnd-colon-1);
+            if (name == "x-chim-recovery") {
+                recovery = headers.substr(colon+1,lineEnd-colon-1);
+                recovery.erase(0, recovery.find_first_not_of(" \t"));
+            }
         }
         start = lineEnd + 2;
     }
-    return false;
+    return !save.empty() && Accept(std::move(save), std::move(recovery), epoch);
 }
 }

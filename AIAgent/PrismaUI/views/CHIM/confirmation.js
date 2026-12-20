@@ -7,6 +7,9 @@
     var cancelButton = document.getElementById('confirmation-cancel');
     var acceptButton = document.getElementById('confirmation-accept');
     var closeButton = document.getElementById('confirmation-close');
+    var deleteButton = document.getElementById('confirmation-delete');
+    var recovery = null;
+    var confirmingDelete = false;
     var resolved = false;
 
     function send(command) {
@@ -29,7 +32,13 @@
         }
         resolved = true;
         hideLocal();
-        send(command);
+        if (recovery) {
+            var action = 'later';
+            if (command === 'accept') action = confirmingDelete ? 'delete' : 'keep';
+            send(action + '|' + recovery.id);
+        } else {
+            send(command);
+        }
     }
 
     window.showChimConfirmation = function (jsonPayload) {
@@ -41,18 +50,42 @@
         }
 
         resolved = false;
+        recovery = payload.rollback ? payload : null;
+        confirmingDelete = false;
+        deleteButton.hidden = !recovery;
+        acceptButton.removeAttribute('data-danger');
         title.textContent = payload.title || 'Confirm Action';
         message.textContent = payload.message || '';
         cancelButton.textContent = payload.cancelLabel || 'Cancel';
         acceptButton.textContent = payload.acceptLabel || 'Accept';
 
         root.classList.remove('hidden');
-        window.setTimeout(function () {
-            acceptButton.focus();
-        }, 0);
+        if (recovery) {
+            cancelButton.focus();
+        } else {
+            window.setTimeout(function () {
+                if (!recovery && !resolved) acceptButton.focus();
+            }, 0);
+        }
     };
 
+    deleteButton.addEventListener('click', function () {
+        if (!recovery || resolved || confirmingDelete) return;
+        confirmingDelete = true;
+        title.textContent = 'Delete recovery copy?';
+        message.textContent = 'This permanently deletes the separate copy of your later CHIM history. Your current playthrough stays unchanged.';
+        deleteButton.hidden = true;
+        cancelButton.textContent = 'Go Back';
+        acceptButton.textContent = 'Delete Copy';
+        acceptButton.setAttribute('data-danger', '');
+        cancelButton.focus();
+    });
+
     cancelButton.addEventListener('click', function () {
+        if (confirmingDelete) {
+            window.showChimConfirmation(JSON.stringify(recovery));
+            return;
+        }
         choose('cancel');
     });
 
@@ -64,8 +97,48 @@
         choose('accept');
     });
 
+    window.onChimRecoveryKey = function (requestId, command) {
+        if (!recovery || recovery.id !== requestId || resolved || root.classList.contains('hidden')) {
+            return;
+        }
+        if (command === 'escape') {
+            choose('escape');
+            return;
+        }
+
+        var buttons = [closeButton, cancelButton];
+        if (!deleteButton.hidden) buttons.push(deleteButton);
+        buttons.push(acceptButton);
+        var focused = buttons.indexOf(document.activeElement);
+        if (command === 'enter') {
+            (focused === -1 ? cancelButton : buttons[focused]).click();
+        } else if (command === 'next' || command === 'previous') {
+            var direction = command === 'next' ? 1 : -1;
+            var start = focused === -1 ? buttons.indexOf(cancelButton) : focused;
+            buttons[(start + direction + buttons.length) % buttons.length].focus();
+        }
+    };
+
+    function preventDuplicateRecoveryKey(event) {
+        if (recovery && recovery.nativeKeyboard && !root.classList.contains('hidden') &&
+            (event.key === 'Tab' || event.key === 'Enter' || event.key === 'Escape')) {
+            event.preventDefault();
+            return true;
+        }
+        return false;
+    }
+
     window.addEventListener('keydown', function (event) {
-        if (root.classList.contains('hidden')) {
+        if (root.classList.contains('hidden') || preventDuplicateRecoveryKey(event)) {
+            return;
+        }
+        if (recovery && (event.key === 'Tab' || event.key === 'Enter')) {
+            event.preventDefault();
+            if (!event.repeat) {
+                var command = 'enter';
+                if (event.key === 'Tab') command = event.shiftKey ? 'previous' : 'next';
+                window.onChimRecoveryKey(recovery.id, command);
+            }
             return;
         }
         if (event.key === 'Escape') {
@@ -73,6 +146,7 @@
             choose('escape');
         }
     });
+    window.addEventListener('keyup', preventDuplicateRecoveryKey);
 
     function notifyReady() {
         send('dom_ready');

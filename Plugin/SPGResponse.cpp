@@ -29,7 +29,7 @@ SPGResponse& SPGResponse::getInstance() {
     return instance;
 }
 
-void SPGResponse::decodeAndEnqueue(const std::string& data, bool rechatGenerated) {
+void SPGResponse::decodeAndEnqueue(const std::string& data, bool rechatGenerated, DialogueHold::Intent intent) {
     if (!PlaythroughSession::Allowed(PlaythroughSession::Context())) return;
     std::stringstream ss(data);
     std::string line;
@@ -55,7 +55,7 @@ void SPGResponse::decodeAndEnqueue(const std::string& data, bool rechatGenerated
         auto now = std::chrono::high_resolution_clock::now().time_since_epoch();
         auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
 
-        ResponseItem fitem = {message, nanos, actorname, rechatGenerated};
+        ResponseItem fitem = {message, nanos, actorname, rechatGenerated, intent};
         
         this->enqueue(action, fitem);
         
