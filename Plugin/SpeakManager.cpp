@@ -1426,14 +1426,14 @@ void QueuePlaybackVoiceCleanup(bool playbackEnded)
 }
 
 namespace {
-    // The topic manager retains the closing line separately. Require an active
-    // voice timer so retained topic state cannot block later CHIM responses.
-    bool NativeDialogueClosing(RE::Actor* speaker, const RE::MenuTopicManager* topics)
+    // The closing topic can disappear before the farewell ends. A held
+    // reply still identifies its speaker. Check live speech before resuming.
+    bool NativeDialogueClosing(RE::Actor* speaker, const RE::MenuTopicManager* topics, RE::ActorHandle heldSpeaker)
     {
-        if (!topics || topics->menuOpen || !topics->lastTopicInfo) return false;
+        if (!topics || topics->menuOpen) return false;
         const RE::ObjectRefHandle handle = speaker->GetHandle();
         const auto& runtime = speaker->GetActorRuntimeData();
-        return topics->lastSpeaker == handle && runtime.currentProcess &&
+        return ((heldSpeaker && heldSpeaker == speaker->GetHandle()) || topics->lastSpeaker == handle) && runtime.currentProcess &&
                runtime.voiceTimer > 0.0f && !speaker->QSpeakingDone();
     }
 
@@ -1449,13 +1449,14 @@ namespace {
             line = std::make_shared<Line>();
             const auto allowedMenu = guardedLine ? guardedLine->intent.allowedMenu : 0;
             tasks->AddTask([handle = speaker->GetHandle(), generation, allowedMenu,
+                            heldSpeaker = guardedLine ? guardedLine->heldSpeaker : RE::ActorHandle{},
                             guarded = guardedLine != nullptr, active = std::weak_ptr<void>(line)] {
                 if (active.expired() || generation != PrismaUIBridge::GetDialogueStopGeneration()) return;
                 auto actor = handle.get();
                 if (!actor) return;
                 if (guarded && !AllowActorsOnScene) {
                     const auto* topics = RE::MenuTopicManager::GetSingleton();
-                    if (NativeDialogueClosing(actor.get(), topics) ||
+                    if (NativeDialogueClosing(actor.get(), topics, heldSpeaker) ||
                         (topics && topics->IsCurrentSpeaker(handle) &&
                          allowedMenu != DialogueHold::menuSession.load())) return;
                 }
@@ -2726,7 +2727,7 @@ namespace {
         const auto* topics = RE::MenuTopicManager::GetSingleton();
         return DialogueHold::ShouldHold(line.intent, !AllowActorsOnScene, line.intent.automatic && speaker->GetCurrentScene(),
             topics && topics->IsCurrentSpeaker(speaker->GetHandle()), DialogueHold::menuSession.load(),
-            NativeDialogueClosing(speaker, topics));
+            NativeDialogueClosing(speaker, topics, line.heldSpeaker));
     }
 
     bool ExpiredSpeech(const ScriptLine& line) {
