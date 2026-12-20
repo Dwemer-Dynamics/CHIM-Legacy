@@ -61,8 +61,8 @@
 
 using json = nlohmann::json;
 
-#define PLUGIN_VERSION "3.5.2"
-#define PLUGIN_RELEASE_DATE "2026-12-16"
+#define PLUGIN_VERSION "3.5.3"
+#define PLUGIN_RELEASE_DATE "2026-12-20"
 
 const char* GetPluginVersion()
 {
@@ -2453,6 +2453,7 @@ private:
                     if (!newResponse.text.empty()) {
                         ScriptLine l = ScriptLine::parse(newResponse.text, newResponse.actor.c_str());
                         l.rechatGenerated = newResponse.rechatGenerated;
+                        l.intent = newResponse.intent;
 
                         if (IsPlayerActorName(l.actor)) {  // Player has talk. Remove NPC speech.
                             // A long player line arrives as several parts; the part already playing finishes.
@@ -2468,7 +2469,7 @@ private:
                     DirectorScene::ProcessActions();
                     ItemInteraction::Tick();
 
-                    ScriptLine l = SpeakManager::getInstance().getFirstItem();
+                    ScriptLine l = SpeakManager::getInstance().nextForDispatch();
 
                     if (!l.actor.empty()) {
                         if (!SpeakManager::getInstance().getProcessing()) {
@@ -2487,6 +2488,7 @@ private:
                                     try {
                                         logger::info("[ProcessingThread] Starting processing for actor: {}", threadData.actor);
                                         auto actorname = threadData.actor;
+                                        if (SpeakManager::getInstance().getFirstItem().queueId != threadData.queueId) return;
 
                                         if (actorname == "rolemaster") {
                                             logger::info("[ProcessingThread] Processing rolemaster action: {}", threadData.action);
@@ -2503,13 +2505,14 @@ private:
                                                     auto act = agentPtr->getActor();
                                                     if (act && act->AsActorState() && act->AsActorState()->IsUnconscious()) {
                                                         logger::info("[ProcessingThread] Skipping {} - unconscious (cannot speak)", agentPtr->getActorName());
-                                                        SpeakManager::getInstance().dequeueFirstItem();
+                                                        SpeakManager::getInstance().dropMatchingHeadItem(threadData, true);
                                                         return;
                                                     }
                                                     logger::info("[ProcessingThread] Processing agent: {}", agentPtr->getActorName());
                                                     SpeakManager::getInstance().process(agentPtr.get());
                                                     logger::debug("[ProcessingThread] Processed agent: {}", agentPtr->getActorName());
                                                 } else {
+                                                    if (threadData.held) SpeakManager::getInstance().dropMatchingHeadItem(threadData, true);
                                                     logger::warn("[ProcessingThread] Agent not available: {}", agentPtr->getActorName());
                                                 }
                                             } else {
@@ -2519,7 +2522,7 @@ private:
                                                 for (const auto& agent : agents) {
                                                     logger::debug("[ProcessingThread] - {}", agent->getActorName());
                                                 }
-                                                SpeakManager::getInstance().dequeueFirstItem();
+                                                SpeakManager::getInstance().dropMatchingHeadItem(threadData, true);
                                             }
                                         }
                                         logger::info("[ProcessingThread] Completed processing for actor: {}", threadData.actor);
@@ -2816,6 +2819,7 @@ private:
                     // cheap auto-add below stays responsive so NPC detection does not depend on this pass.
                     if (maintenanceNow - lastAgentMaintenanceAt >= std::chrono::seconds(MAINTENANCE_TIMEOUT)) {
                         lastAgentMaintenanceAt = maintenanceNow;
+                        QueuePlaybackVoiceCleanup(false);
                         ranAgentMaintenance = true;
                         AIAgentManager& aiam = AIAgentManager::getInstance();
                         std::string beings = InspectManagedAgents(RE::PlayerCharacter::GetSingleton(), 15000, ",",
@@ -3069,13 +3073,6 @@ private:
                                             }
                                             agent->resetForgetCleanCounter();  // 1,0.14 Forget about this actor
                                             // agent->getActor()->EndDialogue(); // 1.0.13
-                                            if (agent->getOriginalVoice() != nullptr) {
-                                                agent->getActor()->GetActorBase()->voiceType = agent->getOriginalVoice();
-                                            }
-
-                                            logger::info("[CLEANER] Clean: Restoring voice for {} {:#x} ",
-                                                         npc->GetDisplayFullName(), agent->getOriginalVoice()->formID);
-
                                         } else {  // Actor not present
 
                                             agent->increaseForgetCleanCounter();
@@ -3091,13 +3088,7 @@ private:
                                                 if (actorByForm) {
                                                     auto actor = actorByForm->As<RE::Actor>();
                                                     if (actor) {
-                                                        if (agent->getOriginalVoice() != nullptr) {
-                                                            logger::info("[CLEANER] Dirty: Restoring voice for {} {:#x} ",
-                                                                         actor->GetDisplayFullName(),
-                                                                         agent->getOriginalVoice()->formID);
-                                                            actor->GetActorBase()->voiceType = agent->getOriginalVoice();
-                                                            actor->AllowPCDialogue(true);
-                                                        }
+                                                        actor->AllowPCDialogue(true);
                                                     }
                                                 }
 
@@ -3734,6 +3725,9 @@ namespace ProcessorMenu {
 
         RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event,
                                               RE::BSTEventSource<RE::MenuOpenCloseEvent>* source) override {
+            if (event && event->menuName == RE::DialogueMenu::MENU_NAME) {
+                ++DialogueHold::menuSession;
+            }
             if (event && !event->opening) {
                 if (auto* tasks = SKSE::GetTaskInterface()) tasks->AddTask([]() { HTTPManager::ShowPlaythroughNotices(); });
             }
@@ -3884,6 +3878,8 @@ namespace ProcessorScreenShot {
 
     void DXGIPresentHook::thunk(std::uint32_t a_p1) {
         func(a_p1);
+
+        PrismaUIBridge::PollRecoveryConfirmationKeys();
 
         // Pace the per-frame VR camera snapshot for the spatial audio engine (VR-only; no-op in SE/AE).
         SpatialAwareness::UpdatePlayerCameraSnapshot();
@@ -4197,12 +4193,6 @@ namespace ProcessorSerialization {
                             auto agent = aiam.createAgent();
                             agent->setActor(actor);
                             agent->setAvailable(true);
-                            if (actor->GetActorBase()->voiceType) {
-                                agent->setOriginalVoice(actor->GetActorBase()->voiceType);
-                                logger::debug("Actor {} , storing original voice {:08X}", agent->getActorName(),
-                                              actor->GetActorBase()->voiceType->GetFormID());
-                            }
-
                             agent->setManuallyAdded(true);
                             aiam.addAgent(agent);
 
@@ -6011,7 +6001,6 @@ OnSaveGame{
         agent->setActor(narrator);
         agent->setAvailable(true);
         agent->setNarrator(true);
-        agent->setOriginalVoice(narrator->GetActorBase()->voiceType);
         agent->overrideActorName(NARRATOR_NAME);
         logger::info("Narrator initialized for {}", narrator->GetDisplayFullName());
         aiam.addAgent(agent);
@@ -7940,7 +7929,6 @@ OnLoadedGame {
         agent->setActor(narrator);
         agent->setAvailable(true);
         agent->setNarrator(true);
-        agent->setOriginalVoice(narrator->GetActorBase()->voiceType);
         agent->overrideActorName(NARRATOR_NAME);
         logger::info("Narrator initialized for {}", narrator->GetDisplayFullName());
         aiam.addAgent(agent);
@@ -8148,6 +8136,7 @@ OnLoadedGame {
 
 OnLoadingGame {
     PlaythroughSession::BeginLoad();
+    RestorePlaybackVoices(true);
     PrismaUIBridge::SetChatboxBackgroundLifeReady();
     logger::info("OnLoadingGame");
     SpatialAwareness::ResetDoorStates();
@@ -8185,6 +8174,7 @@ OnLoadingGame {
 
 OnNewGame {
     PlaythroughSession::BeginLoad();
+    RestorePlaybackVoices(true);
     PrismaUIBridge::SetChatboxBackgroundLifeReady();
     PlaythroughSession::Character();
     PlaythroughSession::Connect([]() {
@@ -8250,7 +8240,6 @@ OnNewGame {
     agent->setActor(narrator);
     agent->setAvailable(true);
     agent->setNarrator(true);
-    agent->setOriginalVoice(narrator->GetActorBase()->voiceType);
     agent->overrideActorName(NARRATOR_NAME);
     aiam.setPlayerName("Prisoner");
     logger::info("Narrator initialized for {}", narrator->GetDisplayFullName());
@@ -8371,6 +8360,9 @@ EventHandlers {
         if (!playerCell || !playerCell->IsAttached()) {
             logger::trace("[TESCellFullyLoadedEvent] Player cell unavailable; skipping transition handling");
         } else {
+            static RE::FormID speechCell = 0;
+            if (speechCell && speechCell != playerCell->GetFormID()) ++DialogueHold::cellGeneration;
+            speechCell = playerCell->GetFormID();
             static RE::FormID staticLastPlayerCellFormId = 0;
             const RE::FormID currentPlayerCellFormId = playerCell->GetFormID();
             if (staticLastPlayerCellFormId == 0) {

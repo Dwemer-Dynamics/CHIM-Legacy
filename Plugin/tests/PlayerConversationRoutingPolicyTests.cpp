@@ -1,4 +1,5 @@
 #include "PlayerConversationRoutingPolicy.h"
+#include "DialogueHold.h"
 #include "SpatialGeometryPolicy.h"
 #include "SpatialDoorStatePolicy.h"
 
@@ -135,6 +136,16 @@ int main()
     Check(GetAutomaticBlockReason(eligibility) == "scene", "Scene Safety was not enforced");
     eligibility.sceneDialogueEnabled = true;
     Check(GetAutomaticBlockReason(eligibility).empty(), "Enabled scene dialogue was ignored");
+
+    DialogueHold::Intent pending;
+    Check(DialogueHold::ShouldHold(pending, true, false, true, 1), "Menu opened after queueing");
+    Check(!DialogueHold::ShouldHold(pending, true, false, false, 1), "An unrelated speaker was held");
+    Check(!DialogueHold::ShouldHold(pending, false, true, true, 1), "Disabled safety blocked playback");
+    Check(DialogueHold::ShouldHold(pending, true, true, false, 1), "Automatic scene line started");
+    pending.automatic = false;
+    pending.allowedMenu = 1;
+    Check(!DialogueHold::ShouldHold(pending, true, true, true, 1), "Intentional direct request blocked");
+    Check(DialogueHold::ShouldHold(pending, true, false, true, 2), "Menu exemption leaked across sessions");
 
     Check(!ShouldCheckAutomaticEligibility("mod_event|1|date|hello", RequestEligibility::ExplicitTarget, true),
           "Explicit script request did not bypass automatic eligibility for its target");

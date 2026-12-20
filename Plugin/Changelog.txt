@@ -1,3 +1,13 @@
+3.5.3 - 2026-12-20
+* Added History Recovery so you can keep later conversations and diary entries when you load an older save.
+* Added support for fractions of a day in the Game days behind setting.
+* Improved NPC diaries so entries focus on new events and repeat less.
+* Fixed queued replies interrupting a character's dialogue, farewells and scripted scenes when NPC Scene Safety is on.
+* Fixed merchants and innkeepers losing trade and room rental options after speaking.
+* Fixed NPCs remembering replies you never heard after choosing Keep History.
+* Fixed Background Life placing indoor NPCs at unrelated locations.
+* Fixed local OpenAI-compatible speech services failing when no API key is required.
+
 3.5.2 - 2026-12-16
 * Added a Speech mode selector to the Prisma chatbox for Standard, Whisper, Close and Shout, separate from the other chat modes in Mode.
 * Added a VR page to the CHIM MCM in Skyrim VR, with a CHIM Gestures in VRIK toggle and Soulgaze HD Mode, which now starts off on new VR saves.
