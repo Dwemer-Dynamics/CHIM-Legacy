@@ -2453,6 +2453,7 @@ private:
                     if (!newResponse.text.empty()) {
                         ScriptLine l = ScriptLine::parse(newResponse.text, newResponse.actor.c_str());
                         l.rechatGenerated = newResponse.rechatGenerated;
+                        l.intent = newResponse.intent;
 
                         if (IsPlayerActorName(l.actor)) {  // Player has talk. Remove NPC speech.
                             // A long player line arrives as several parts; the part already playing finishes.
@@ -2468,7 +2469,7 @@ private:
                     DirectorScene::ProcessActions();
                     ItemInteraction::Tick();
 
-                    ScriptLine l = SpeakManager::getInstance().getFirstItem();
+                    ScriptLine l = SpeakManager::getInstance().nextForDispatch();
 
                     if (!l.actor.empty()) {
                         if (!SpeakManager::getInstance().getProcessing()) {
@@ -2487,6 +2488,7 @@ private:
                                     try {
                                         logger::info("[ProcessingThread] Starting processing for actor: {}", threadData.actor);
                                         auto actorname = threadData.actor;
+                                        if (SpeakManager::getInstance().getFirstItem().queueId != threadData.queueId) return;
 
                                         if (actorname == "rolemaster") {
                                             logger::info("[ProcessingThread] Processing rolemaster action: {}", threadData.action);
@@ -3722,6 +3724,9 @@ namespace ProcessorMenu {
 
         RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event,
                                               RE::BSTEventSource<RE::MenuOpenCloseEvent>* source) override {
+            if (event && event->menuName == RE::DialogueMenu::MENU_NAME) {
+                ++DialogueHold::menuSession;
+            }
             if (event && !event->opening) {
                 if (auto* tasks = SKSE::GetTaskInterface()) tasks->AddTask([]() { HTTPManager::ShowPlaythroughNotices(); });
             }
@@ -8352,6 +8357,9 @@ EventHandlers {
         if (!playerCell || !playerCell->IsAttached()) {
             logger::trace("[TESCellFullyLoadedEvent] Player cell unavailable; skipping transition handling");
         } else {
+            static RE::FormID speechCell = 0;
+            if (speechCell && speechCell != playerCell->GetFormID()) ++DialogueHold::cellGeneration;
+            speechCell = playerCell->GetFormID();
             static RE::FormID staticLastPlayerCellFormId = 0;
             const RE::FormID currentPlayerCellFormId = playerCell->GetFormID();
             if (staticLastPlayerCellFormId == 0) {
