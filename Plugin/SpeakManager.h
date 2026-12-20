@@ -13,6 +13,7 @@
 #include <queue>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "Globals.h"
@@ -28,6 +29,7 @@ struct DialogueHold::Reply {
     RE::ActorHandle heldSpeaker;
     std::chrono::steady_clock::time_point deadline{};
     bool cancelled = false;
+    std::unordered_set<std::string> abortedUtterances;
 };
 
 struct ScriptLine {
@@ -50,6 +52,7 @@ struct ScriptLine {
     DialogueHold::Intent intent{};
     std::uint64_t queueId = 0;
     bool held = false;
+    bool abortQueued = false;
     RE::ActorHandle heldSpeaker;
     std::shared_ptr<char[]> audio;
     std::uint32_t audioSize = 0;
@@ -147,6 +150,7 @@ private:
     std::deque<ScriptLine> scriptQueue;
     std::uint64_t nextQueueId = 0;
     bool deferIfBusy(ScriptLine& line, RE::Actor* speaker);
+    void collectSpeechAbort(ScriptLine& line, std::vector<std::string>& ids);
     std::mutex mtx;  // Mutex for thread safety
     bool isProcessing;
     std::chrono::high_resolution_clock::time_point lastUsedTime;
@@ -168,6 +172,7 @@ private:
     std::string currentPlaybackUtteranceId = "";
     std::string currentPlaybackActor = "";
     bool currentPlaybackUtteranceConfirmed = false;
+    bool currentPlaybackAbortQueued = false;
     // Set when processPlayer() claims a voiced player line; cleared with isProcessing.
     bool playerPlaybackOwned = false;
     // Changes on each processing claim so a released worker cannot clear a newer claim.

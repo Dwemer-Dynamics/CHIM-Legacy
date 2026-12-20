@@ -3879,6 +3879,8 @@ namespace ProcessorScreenShot {
     void DXGIPresentHook::thunk(std::uint32_t a_p1) {
         func(a_p1);
 
+        PrismaUIBridge::PollRecoveryConfirmationKeys();
+
         // Pace the per-frame VR camera snapshot for the spatial audio engine (VR-only; no-op in SE/AE).
         SpatialAwareness::UpdatePlayerCameraSnapshot();
 

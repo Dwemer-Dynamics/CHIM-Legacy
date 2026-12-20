@@ -60,9 +60,13 @@
         acceptButton.textContent = payload.acceptLabel || 'Accept';
 
         root.classList.remove('hidden');
-        window.setTimeout(function () {
-            (recovery ? cancelButton : acceptButton).focus();
-        }, 0);
+        if (recovery) {
+            cancelButton.focus();
+        } else {
+            window.setTimeout(function () {
+                if (!recovery && !resolved) acceptButton.focus();
+            }, 0);
+        }
     };
 
     deleteButton.addEventListener('click', function () {
@@ -93,8 +97,48 @@
         choose('accept');
     });
 
+    window.onChimRecoveryKey = function (requestId, command) {
+        if (!recovery || recovery.id !== requestId || resolved || root.classList.contains('hidden')) {
+            return;
+        }
+        if (command === 'escape') {
+            choose('escape');
+            return;
+        }
+
+        var buttons = [closeButton, cancelButton];
+        if (!deleteButton.hidden) buttons.push(deleteButton);
+        buttons.push(acceptButton);
+        var focused = buttons.indexOf(document.activeElement);
+        if (command === 'enter') {
+            (focused === -1 ? cancelButton : buttons[focused]).click();
+        } else if (command === 'next' || command === 'previous') {
+            var direction = command === 'next' ? 1 : -1;
+            var start = focused === -1 ? buttons.indexOf(cancelButton) : focused;
+            buttons[(start + direction + buttons.length) % buttons.length].focus();
+        }
+    };
+
+    function preventDuplicateRecoveryKey(event) {
+        if (recovery && recovery.nativeKeyboard && !root.classList.contains('hidden') &&
+            (event.key === 'Tab' || event.key === 'Enter' || event.key === 'Escape')) {
+            event.preventDefault();
+            return true;
+        }
+        return false;
+    }
+
     window.addEventListener('keydown', function (event) {
-        if (root.classList.contains('hidden')) {
+        if (root.classList.contains('hidden') || preventDuplicateRecoveryKey(event)) {
+            return;
+        }
+        if (recovery && (event.key === 'Tab' || event.key === 'Enter')) {
+            event.preventDefault();
+            if (!event.repeat) {
+                var command = 'enter';
+                if (event.key === 'Tab') command = event.shiftKey ? 'previous' : 'next';
+                window.onChimRecoveryKey(recovery.id, command);
+            }
             return;
         }
         if (event.key === 'Escape') {
@@ -102,6 +146,7 @@
             choose('escape');
         }
     });
+    window.addEventListener('keyup', preventDuplicateRecoveryKey);
 
     function notifyReady() {
         send('dom_ready');
