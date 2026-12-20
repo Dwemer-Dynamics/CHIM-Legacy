@@ -163,6 +163,25 @@ static std::string AutomaticResponseBlockReason(
         agent, actor, RE::PlayerCharacter::GetSingleton(), options);
 }
 
+// Only a request made inside this speaker's current conversation may answer over the menu.
+static DialogueHold::Intent CaptureSpeechIntent(RE::Actor* actor, bool direct) {
+    DialogueHold::Intent intent;
+    intent.request = DialogueHold::playerRequest.load();
+    intent.cell = DialogueHold::cellGeneration.load();
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    auto* cell = player ? player->GetParentCell() : nullptr;
+    intent.originCell = cell ? cell->GetFormID() : 0;
+    if (actor && direct) {
+        const auto session = DialogueHold::menuSession.load();
+        const auto* topics = RE::MenuTopicManager::GetSingleton();
+        if (topics && topics->IsCurrentSpeaker(actor->GetHandle())) {
+            intent.allowedMenu = session;
+            intent.speaker = actor->GetFormID();
+        }
+    }
+    return intent;
+}
+
 static void QueueInterruptNPC(RE::Actor* actor, std::shared_ptr<AIAgent> agent, const std::string& listener,
                               bool enforceAutomaticEligibility)
 {
@@ -178,6 +197,8 @@ static void QueueInterruptNPC(RE::Actor* actor, std::shared_ptr<AIAgent> agent, 
             return;
         }
 
+        const auto* topics = RE::MenuTopicManager::GetSingleton();
+        if (!AllowActorsOnScene && topics && topics->IsCurrentSpeaker(resolvedActor->GetHandle())) return;
         if (enforceAutomaticEligibility) {
             // Action results and automatic events must not cut into an authored scene.
             if (DirectorScene::Active()) return;
@@ -792,7 +813,7 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
                   std::uint64_t directorGeneration = 0,
                   PlayerConversationRoutingPolicy::RequestEligibility eligibility =
                       PlayerConversationRoutingPolicy::RequestEligibility::EventDefault,
-                  RE::FormID requestedActor = 0) {
+                  RE::FormID requestedActor = 0, DialogueHold::Intent intent = {}) {
         const auto loadEpoch = PlaythroughSession::Context();
         if (!PlaythroughSession::Allowed(loadEpoch)) return 0;
         if (!ChimInteraction::Enabled() || dialogueStopGenerationSnapshot != PrismaUIBridge::GetDialogueStopGeneration()) return 0;
@@ -958,6 +979,7 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
         RE::Actor* npc = nullptr;
         std::string targetFollower;
         std::size_t streamedLineCount = 0;
+        std::unordered_map<RE::FormID, std::shared_ptr<DialogueHold::Reply>> speakerReplies;
         std::string closeReason = "unknown";
 
         char buffer[BUFFER_SIZE];
@@ -1119,7 +1141,17 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
                             continue;
                         }
 
-                        spgResponse.decodeAndEnqueue(line.c_str(), rechatDepth > 0);
+                        auto lineIntent = intent;
+                        lineIntent.speaker = responseActor ? responseActor->GetFormID() : 0;
+                        lineIntent.automatic = PlayerConversationRoutingPolicy::ShouldCheckAutomaticEligibility(
+                            decodedMsg, eligibility, lineIntent.speaker == requestedActor);
+                        if (lineIntent.speaker != intent.speaker || lineIntent.automatic) lineIntent.allowedMenu = 0;
+                        if (lineParts[1] == "ScriptQueue" && lineIntent.speaker && !IsPlayerStreamActor(responseActorName)) {
+                            auto& reply = speakerReplies[lineIntent.speaker];
+                            if (!reply) reply = std::make_shared<DialogueHold::Reply>();
+                            lineIntent.reply = reply;
+                        }
+                        spgResponse.decodeAndEnqueue(line.c_str(), rechatDepth > 0, lineIntent);
                         streamedLineCount++;
 
 
@@ -1999,7 +2031,7 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
     }
 
     // Each player request supersedes a pending automatic responder decision.
-    static std::atomic<std::uint64_t> playerRoutingRequest{0};
+    static auto& playerRoutingRequest = DialogueHold::playerRequest;
     // Total bound for connect, send and reply; the server bounds its provider call at 1500 ms.
     static constexpr std::chrono::milliseconds kAutomaticDecisionBound{2000};
     static constexpr std::size_t kAutomaticDecisionMaxResponseBytes = 16 * 1024;
@@ -2873,8 +2905,10 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
                             : PrismaUIBridge::GetCurrentChatboxMode() == "DIRECTOR"));
         const auto directorGeneration = directorRequest ? DirectorScene::BeginRequest() : DirectorScene::Generation();
         const auto dialogueStopGeneration = PrismaUIBridge::GetDialogueStopGeneration();
+        if (isPlayerInputRequest && !routingContext) ++playerRoutingRequest;
+        const auto intent = CaptureSpeechIntent(listenerPtr, isPlayerInputRequest && directedChat);
         auto queueStreamRequest =
-            [outboundMsg, listener, rechatDepth, forceGodMode, dialogueStopGeneration, directorGeneration](bool inventoryDelivered) {
+            [outboundMsg, listener, rechatDepth, forceGodMode, dialogueStopGeneration, directorGeneration, intent](bool inventoryDelivered) {
                 if (!inventoryDelivered) {
                     logger::warn("[HTTPStream] Continuing request for {} after inventory refresh failed", listener);
                 }
@@ -2883,10 +2917,11 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
                     : "HTTPStreamRechat";
                 ThreadPool::getInstance().enqueue(
                     taskName,
-                    [outboundMsg, listener, rechatDepth, forceGodMode, dialogueStopGeneration, directorGeneration]() {
+                    [outboundMsg, listener, rechatDepth, forceGodMode, dialogueStopGeneration, directorGeneration, intent]() {
                         std::string finalMsg(base64_encode(outboundMsg.c_str(), std::strlen(outboundMsg.c_str())));
                         sendMsgStream(finalMsg.c_str(), false, listener, rechatDepth, forceGodMode,
-                                      dialogueStopGeneration, directorGeneration);
+                                      dialogueStopGeneration, directorGeneration,
+                                      PlayerConversationRoutingPolicy::RequestEligibility::EventDefault, 0, intent);
                     },
                     listener, std::chrono::seconds(90));
             };
@@ -2994,13 +3029,16 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
         const auto dialogueStopGeneration =
             isCombatBark ? combatBarkTicket.dialogueStopGeneration : PrismaUIBridge::GetDialogueStopGeneration();
         const auto actorHandle = actor->GetHandle();
-        auto enqueueStream = [listener, rechatDepth, dialogueStopGeneration, eligibility, actorFormID, actorHandle,
+        const bool playerInput = PlayerConversationRoutingPolicy::IsPlayerInitiatedRequest(msg);
+        if (playerInput) ++playerRoutingRequest;
+        const auto intent = CaptureSpeechIntent(actor, playerInput);
+        auto enqueueStream = [listener, rechatDepth, dialogueStopGeneration, eligibility, actorFormID, actorHandle, intent,
                               agent, isCombatBark, combatBarkTicket](
                                  std::string msg, std::chrono::steady_clock::time_point eligibilitySampledAt) {
             ThreadPool::getInstance().enqueue(
                 rechatDepth == 0 ? "HTTPStream" : "HTTPStreamRechat",
                 [msg = std::move(msg), listener, rechatDepth, dialogueStopGeneration, eligibility, actorFormID,
-                 actorHandle, agent, isCombatBark, combatBarkTicket, eligibilitySampledAt]() {
+                 actorHandle, agent, isCombatBark, combatBarkTicket, eligibilitySampledAt, intent]() {
                     if (isCombatBark) {
                         if (!CombatBarkTicketCurrent(combatBarkTicket)) {
                             logger::info("[HTTPStream] Dropping queued combat bark for {}; combat or interaction ended",
@@ -3024,7 +3062,7 @@ int sendMsgStream(const char* msg, bool close_asap, std::string speaker, int rec
                     }
                     std::string finalMsg(base64_encode(msg.c_str(), std::strlen(msg.c_str())));
                     sendMsgStream(finalMsg.c_str(), false, listener, rechatDepth, false, dialogueStopGeneration,
-                                  0, eligibility, actorFormID);
+                                  0, eligibility, actorFormID, intent);
                 },
                 listener, std::chrono::seconds(90));
         };

@@ -19,6 +19,7 @@
 #include <sstream>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "Commands.h"
@@ -1477,27 +1478,11 @@ namespace {
     };
 }
 
-int DownloadAndPlay(std::string text, float preclip, float postclip, std::string speaker, std::string phonetic = "",
-                    float volumeBoost = 1.0f, float forcedDuration = -1, bool applyMuffleFilter = false,
-                    const std::string& cacheKey = "", std::uint64_t queuedGeneration = 0,
-                    const std::string& utteranceId = "", const std::string& expression = "") {
-    SpeechPlaybackTrace trace{utteranceId};
-    if (!ChimInteraction::Enabled()) { trace.stage = "cancelled"; trace.reason = "interaction_disabled"; return 2; }
-    const auto interactionGeneration = queuedGeneration;
-    if (interactionGeneration != PrismaUIBridge::GetDialogueStopGeneration()) { trace.stage = "cancelled"; trace.reason = "superseded"; return 2; }
-    // [DAP-PHASE] markers: on freeze, last logged phase names the hung call.
-    auto _dap_t0 = std::chrono::high_resolution_clock::now();
-    auto _dap_phase = [&](const char* name) {
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                      std::chrono::high_resolution_clock::now() - _dap_t0).count();
-        logger::info("[DAP-PHASE name={} elapsed={}ms speaker={}]", name, ms, speaker);
-    };
-
-    _dap_phase("entry");
-    logger::debug("[SpeakManager] Starting DownloadAndPlay - Text: '{}', PreClip: {}, PostClip: {}, Speaker: {}, Phonetic: {}, VolumeBoost: {}, Duration: {}",
-                 text, preclip, postclip, speaker, phonetic, volumeBoost, forcedDuration);
-
-    SpeechTrace(utteranceId, "download_started");
+// A line deferred after downloading keeps its buffer for the next playback attempt.
+static int DownloadSpeechAudio(const std::string& text, const std::string& cacheKey,
+                                std::shared_ptr<char[]>& audio, DWORD& contentLength,
+                                SpeechPlaybackTrace& trace, const auto& _dap_phase) {
+    SpeechTrace(trace.id, "download_started");
     // Initialize the session
     HINTERNET hSession = WinHttpOpen(L"WinHTTP Example/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, NULL, NULL, 0);
     _dap_phase("after_WinHttpOpen");
@@ -1571,7 +1556,6 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
     _dap_phase("after_WinHttpReceiveResponse");
 
     // Query content length
-    DWORD contentLength = 0;
     DWORD lengthSize = sizeof(contentLength);
     if (!WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, NULL, &contentLength,
                              &lengthSize, NULL)) {
@@ -1584,14 +1568,14 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
 
     trace.reason = "read_audio";
     // Allocate buffer for the file content
-    char* buffer = new char[contentLength];
+    audio.reset(new char[contentLength]);
     DWORD totalBytesRead = 0;
     DWORD bytesRead = 0;
 
     // Read the data
     logger::info("[SpeakManager] Reading data");
     _dap_phase("before_WinHttpReadData_loop");
-    while (WinHttpReadData(hRequest, buffer + totalBytesRead, contentLength - totalBytesRead, &bytesRead) &&
+    while (WinHttpReadData(hRequest, audio.get() + totalBytesRead, contentLength - totalBytesRead, &bytesRead) &&
            bytesRead > 0) {
         totalBytesRead += bytesRead;
     }
@@ -1600,7 +1584,6 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
     if (totalBytesRead != contentLength) {
         trace.reason = "incomplete_download";
         logger::info("Incomplete file download: expected {}, got {}", contentLength, totalBytesRead);
-        delete[] buffer;
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
         WinHttpCloseHandle(hSession);
@@ -1615,20 +1598,40 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
 
     // Log success
     
-    SpeechTrace(utteranceId, "download_completed", "", std::chrono::duration<double, std::milli>(
+    SpeechTrace(trace.id, "download_completed", "", std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - trace.started).count(), totalBytesRead);
+    return 0;
+}
+
+constexpr int deferredPlayback = 3;
+
+int DownloadAndPlay(std::string text, float preclip, float postclip, std::string speaker, std::string phonetic = "",
+                    float volumeBoost = 1.0f, float forcedDuration = -1, bool applyMuffleFilter = false,
+                    const std::string& cacheKey = "", std::uint64_t queuedGeneration = 0,
+                    const std::string& utteranceId = "", const std::string& expression = "",
+                    ScriptLine* queuedLine = nullptr, const std::function<bool(RE::Actor*)>& beforePlayback = {},
+                    const std::function<void()>& onStarted = {}) {
+    SpeechPlaybackTrace trace{utteranceId};
+    if (!ChimInteraction::Enabled()) { trace.stage = "cancelled"; trace.reason = "interaction_disabled"; return 2; }
+    const auto interactionGeneration = queuedGeneration;
+    if (interactionGeneration != PrismaUIBridge::GetDialogueStopGeneration()) { trace.stage = "cancelled"; trace.reason = "superseded"; return 2; }
+    // [DAP-PHASE] markers: on freeze, last logged phase names the hung call.
+    auto _dap_t0 = std::chrono::high_resolution_clock::now();
+    auto _dap_phase = [&](const char* name) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::high_resolution_clock::now() - _dap_t0).count();
+        logger::info("[DAP-PHASE name={} elapsed={}ms speaker={}]", name, ms, speaker);
+    };
+
+    _dap_phase("entry");
+    logger::debug("[SpeakManager] Starting DownloadAndPlay - Text: '{}', PreClip: {}, PostClip: {}, Speaker: {}, Phonetic: {}, VolumeBoost: {}, Duration: {}",
+                 text, preclip, postclip, speaker, phonetic, volumeBoost, forcedDuration);
+
+    std::shared_ptr<char[]> audio = queuedLine ? queuedLine->audio : nullptr;
+    DWORD localContentLength = queuedLine ? queuedLine->audioSize : 0;
+    if (!audio && DownloadSpeechAudio(text, cacheKey, audio, localContentLength, trace, _dap_phase) != 0) return 1;
+    auto* buffer = audio.get();
     trace.reason = "audio_initialization";
-    // Play the WAV file
-    // UINT volume = 0xFFFF / 100;
-    // waveOutSetVolume(NULL, MAKELONG(volume, volume));
-    logger::info("Playing buffer: buffer size:  {} , bytes read  {}", contentLength, (bytesRead));
-
-    std::shared_ptr<DWORD> contentLengthP = std::make_shared<DWORD>(contentLength);
-
-    DWORD localContentLength = *contentLengthP;
-
-    // removeLastHalfSecond(reinterpret_cast<BYTE*>(buffer), localContentLength);
-
     double duration = calculateWavDuration(reinterpret_cast<BYTE*>(buffer), localContentLength);
 
     auto& am = AudioManagerController::GetInstance();
@@ -1670,6 +1673,7 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
             speakerActorPointer = currentActor.get()->getActor();
     }
 
+    if (!speakerActorPointer) return -1;
     const bool isHeadVoice = HeadVoiceVolumeUtils::IsHeadVoice(isNarrator, speaker == "Player");
     const float headVoiceVolumeMultiplier =
         isHeadVoice ? SpeakManager::getInstance().getHeadVoiceVolumeMultiplier() : 1.0f;
@@ -1832,6 +1836,15 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
     if (!ChimInteraction::Enabled() || interactionGeneration != PrismaUIBridge::GetDialogueStopGeneration()) {
         trace.stage = "cancelled"; trace.reason = "superseded"; return 2;
     }
+    if (queuedLine) {
+        queuedLine->audio = audio;
+        queuedLine->audioSize = localContentLength;
+        if (!beforePlayback(speakerActorPointer)) {
+            trace.stage = "deferred";
+            trace.reason = "dialogue_guard";
+            return deferredPlayback;
+        }
+    }
     PlaybackVoice voice(isHeadVoice ? nullptr : speakerActorPointer, interactionGeneration);
     if (am.LoadWAV(reinterpret_cast<BYTE*>(buffer), localContentLength)) {
         const auto facialReason = facialLine.Prepare(buffer, localContentLength, text.c_str(), expression);
@@ -1869,6 +1882,8 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
         // before allowing the timer-based facial fallback to write.
         reportFacial("audio-failed", facialLine.Stop(BFA_kAborted));
     }
+
+    if (queuedLine) onStarted();
 
     auto endTime = std::chrono::steady_clock::now()+ std::chrono::duration<double>(1);
 
@@ -2500,8 +2515,6 @@ int DownloadAndPlay(std::string text, float preclip, float postclip, std::string
 
     if (currentActor) logger::info("End talking sentence.<{}>, anim:<{}>", text, currentActor->getCurrentAnimation());
 
-    // Free memory
-    delete[] buffer;
     _dap_phase("exit_clean");
 
     trace.stage = hasBeenAborted ? "interrupted" : "completed";
@@ -2566,8 +2579,9 @@ void SpeakManager::discardPendingInteraction() {
     cancelRechatChain();
     std::lock_guard lock(mtx);
     while (!scriptQueue.empty()) {
+        if (auto& reply = scriptQueue.front().intent.reply) reply->cancelled = true;
         SpeechTrace(scriptQueue.front().utteranceId, "queue_removed", "interaction_disabled");
-        scriptQueue.pop();
+        scriptQueue.pop_front();
     }
 }
 
@@ -2612,9 +2626,139 @@ void SpeakManager::insertInQueue(const ScriptLine& scriptLine) {
     trimmedLine.traceQueuedAt = std::chrono::steady_clock::now();
     SpeechTrace(trimmedLine.utteranceId, "queued");
     trimmedLine.interactionGeneration = PrismaUIBridge::GetDialogueStopGeneration();
-    scriptQueue.push(trimmedLine);
+    trimmedLine.queueId = ++nextQueueId;
+    if (!trimmedLine.intent.request) trimmedLine.intent.request = DialogueHold::playerRequest.load();
+    if (!trimmedLine.intent.cell) {
+        trimmedLine.intent.cell = DialogueHold::cellGeneration.load();
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        auto* cell = player ? player->GetParentCell() : nullptr;
+        trimmedLine.intent.originCell = cell ? cell->GetFormID() : 0;
+    }
+    // The menu checks the head before the next dispatch when deciding whether to release a choice.
+    if (trimmedLine.action == "__player_menu_tts" && !isProcessing) {
+        scriptQueue.push_front(std::move(trimmedLine));
+        return;
+    }
+    if (const auto& reply = trimmedLine.intent.reply) {
+        if (reply->cancelled) {
+            SpeechTrace(trimmedLine.utteranceId, "cancelled", "stale_dialogue");
+            return;
+        }
+        if (reply->heldSpeaker) {
+            trimmedLine.held = true;
+            trimmedLine.heldSpeaker = reply->heldSpeaker;
+        }
+    }
+    scriptQueue.push_back(std::move(trimmedLine));
     logger::info("[SpeakManager] Queue size after insertion: {}", scriptQueue.size());
     // logger::debug("[SpeakManager] Releasing mutex for insertInQueue");
+}
+
+namespace {
+    bool NativeDialogueBusy(const ScriptLine& line, RE::Actor* speaker) {
+        const auto* topics = RE::MenuTopicManager::GetSingleton();
+        return DialogueHold::ShouldHold(line.intent, !AllowActorsOnScene, line.intent.automatic && speaker->GetCurrentScene(),
+            topics && topics->IsCurrentSpeaker(speaker->GetHandle()), DialogueHold::menuSession.load());
+    }
+
+    bool ExpiredSpeech(const ScriptLine& line) {
+        auto* player = RE::PlayerCharacter::GetSingleton();
+        auto* cell = player ? player->GetParentCell() : nullptr;
+        const auto& reply = line.intent.reply;
+        if (reply && (reply->cancelled || (reply->heldSpeaker && std::chrono::steady_clock::now() >= reply->deadline))) {
+            return true;
+        }
+        return !cell || line.intent.originCell != cell->GetFormID() ||
+               line.interactionGeneration != PrismaUIBridge::GetDialogueStopGeneration() ||
+               line.intent.request != DialogueHold::playerRequest.load() ||
+               line.intent.cell != DialogueHold::cellGeneration.load() ||
+               std::chrono::steady_clock::now() - line.traceQueuedAt >= std::chrono::minutes(2);
+    }
+}
+
+// Leave a protected line in the normal queue so all existing cancellation paths still own it.
+bool SpeakManager::deferIfBusy(ScriptLine& line, RE::Actor* speaker) {
+    const bool busy = speaker && NativeDialogueBusy(line, speaker);
+    std::lock_guard lock(mtx);
+    if (scriptQueue.empty() || scriptQueue.front().queueId != line.queueId) return true;
+
+    auto& front = scriptQueue.front();
+    if (!speaker || !speaker->Is3DLoaded() || speaker->IsDead() || !speaker->GetActorRuntimeData().currentProcess ||
+        (line.intent.speaker && line.intent.speaker != speaker->GetFormID()) ||
+        (line.held && line.heldSpeaker != speaker->GetHandle()) ||
+        ((line.held || busy) && ExpiredSpeech(line))) {
+        if (line.intent.reply) line.intent.reply->cancelled = true;
+        SpeechTrace(line.utteranceId, "cancelled", "stale_dialogue");
+        scriptQueue.pop_front();
+        return true;
+    }
+    if (!busy) return false;
+
+    // Only a hold that starts during download needs audio storage. Limit the total across speakers.
+    if (line.audio) {
+        std::size_t bytes = line.audioSize;
+        for (const auto& queued : scriptQueue) {
+            if (queued.queueId != line.queueId) bytes += queued.audioSize;
+        }
+        if (bytes > 16 * 1024 * 1024) {
+            if (line.intent.reply) line.intent.reply->cancelled = true;
+            SpeechTrace(line.utteranceId, "cancelled", "held_audio_limit");
+            scriptQueue.pop_front();
+            return true;
+        }
+        front.audio = line.audio;
+        front.audioSize = line.audioSize;
+    }
+    // The stream keeps this state even when its next sentence has not arrived yet.
+    if (const auto& reply = line.intent.reply; reply && !reply->heldSpeaker) {
+        reply->heldSpeaker = speaker->GetHandle();
+        reply->deadline = line.traceQueuedAt + std::chrono::minutes(2);
+    }
+    for (auto& pending : scriptQueue) {
+        if (pending.actor == line.actor && pending.intent.request == line.intent.request &&
+            pending.intent.reply == line.intent.reply && pending.directorSceneId.empty()) {
+            pending.held = true;
+            pending.heldSpeaker = speaker->GetHandle();
+        }
+    }
+    SpeechTrace(line.utteranceId, "held", "native_dialogue");
+    return true;
+}
+
+// Promote only the first runnable line. Never dispatch a waiting worker or reorder one speaker's sentences.
+ScriptLine SpeakManager::nextForDispatch() {
+    {
+        std::lock_guard lock(mtx);
+        if (!isProcessing && !scriptQueue.empty() && scriptQueue.front().held) {
+            std::unordered_set<std::string> waiting;
+            for (auto it = scriptQueue.begin(); it != scriptQueue.end();) {
+                if (waiting.contains(it->actor)) {
+                    ++it;
+                    continue;
+                }
+                if (it->held) {
+                    auto speaker = it->heldSpeaker.get();
+                    if (!speaker || !speaker->Is3DLoaded() || speaker->IsDead() || ExpiredSpeech(*it)) {
+                        if (it->intent.reply) it->intent.reply->cancelled = true;
+                        SpeechTrace(it->utteranceId, "cancelled", "stale_dialogue");
+                        it = scriptQueue.erase(it);
+                        continue;
+                    }
+                    if (NativeDialogueBusy(*it, speaker.get())) {
+                        waiting.insert(it->actor);
+                        ++it;
+                        continue;
+                    }
+                }
+                std::rotate(scriptQueue.begin(), it, std::next(it));
+                break;
+            }
+            if (!scriptQueue.empty() && waiting.contains(scriptQueue.front().actor)) {
+                return ScriptLine("", "", "", "", "", "");
+            }
+        }
+    }
+    return getFirstItem();
 }
 
 ScriptLine SpeakManager::getFirstItem() {
@@ -2655,7 +2799,7 @@ ScriptLine SpeakManager::getFirstItem() {
                 if (elapsed >= 5) {
                     logger::warn("[SpeakManager] Draining stuck Player line after {}s: '{}'", elapsed, front.subtitle);
                     SpeechTrace(front.utteranceId, "skipped", "stuck_player_line");
-                    scriptQueue.pop();
+                    scriptQueue.pop_front();
                     playerLineText.clear();
                     // Also reset isProcessing in case it's stuck
                     isProcessing = false;
@@ -2699,7 +2843,7 @@ void SpeakManager::dequeueFirstItem() {
 
     if (!scriptQueue.empty()) {
         ScriptLine gone = scriptQueue.front();
-        scriptQueue.pop();
+        scriptQueue.pop_front();
         // logger::debug("[SpeakManager] Dequeued line - Actor: {}, Text: '{}'", gone.actor, gone.subtitle);
         // logger::info("[SpeakManager] Queue size after removal: {}", scriptQueue.size());
     } else {
@@ -2708,7 +2852,7 @@ void SpeakManager::dequeueFirstItem() {
     // logger::debug("[SpeakManager] Releasing mutex for dequeueFirstItem");
 }
 
-bool SpeakManager::dropMatchingHeadItem(const ScriptLine& expectedLine) {
+bool SpeakManager::dropMatchingHeadItem(const ScriptLine& expectedLine, bool cancelReply) {
     std::lock_guard<std::mutex> lock(mtx);
 
     if (scriptQueue.empty()) {
@@ -2717,6 +2861,7 @@ bool SpeakManager::dropMatchingHeadItem(const ScriptLine& expectedLine) {
 
     const auto& front = scriptQueue.front();
     const bool matches =
+        front.queueId == expectedLine.queueId &&
         front.actor == expectedLine.actor &&
         front.subtitle == expectedLine.subtitle &&
         front.action == expectedLine.action &&
@@ -2728,7 +2873,8 @@ bool SpeakManager::dropMatchingHeadItem(const ScriptLine& expectedLine) {
         return false;
     }
 
-    scriptQueue.pop();
+    if (cancelReply && front.held && front.intent.reply) front.intent.reply->cancelled = true;
+    scriptQueue.pop_front();
     return true;
 }
 
@@ -2779,7 +2925,7 @@ void SpeakManager::abortPendingUtterances(const std::string& reason, bool includ
             utteranceIds.push_back(currentPlaybackUtteranceId);
         }
 
-        std::queue<ScriptLine> queueCopy = scriptQueue;
+        std::deque<ScriptLine> queueCopy = scriptQueue;
         while (!queueCopy.empty()) {
             const auto& currentItem = queueCopy.front();
             if (!currentItem.utteranceId.empty() &&
@@ -2787,7 +2933,7 @@ void SpeakManager::abortPendingUtterances(const std::string& reason, bool includ
                 std::find(utteranceIds.begin(), utteranceIds.end(), currentItem.utteranceId) == utteranceIds.end()) {
                 utteranceIds.push_back(currentItem.utteranceId);
             }
-            queueCopy.pop();
+            queueCopy.pop_front();
         }
     }
 
@@ -2822,22 +2968,23 @@ void SpeakManager::deleteQueue(bool isActionCommand, bool keepOwnedPlayerSubtitl
     // logger::info("[SpeakManager] Deleting queue - Current size: {}", scriptQueue.size());
 
     // Temporary queue to hold items we want to keep
-    std::queue<ScriptLine> tempQueue;
+    std::deque<ScriptLine> tempQueue;
 
     while (!scriptQueue.empty()) {
         // Check if the current item should be deleted
         const auto& currentItem = scriptQueue.front();
         if (IsPlayerActorAlias(currentItem.actor, AIAgentManager::getInstance())) {
             // Skip deleting and keep the item in the temporary queue
-            tempQueue.push(currentItem);
+            tempQueue.push_back(currentItem);
         } else {
+            if (currentItem.held && currentItem.intent.reply) currentItem.intent.reply->cancelled = true;
             SpeechTrace(currentItem.utteranceId, "queue_removed", "queue_cleared");
             // Log and delete items that aren't from "Player"
             HTTPManager::log(std::format("delete_event|{}|{}|{}: {}", getCurrentTimeMillis(), GetGameTimeStamp(),
                                          currentItem.actor, currentItem.subtitle));
         }
         // Remove the item from the original queue
-        scriptQueue.pop();
+        scriptQueue.pop_front();
     }
 
     // Swap back the kept items into the original queue
@@ -2862,15 +3009,15 @@ void SpeakManager::deleteQueue(bool isActionCommand, bool keepOwnedPlayerSubtitl
 void SpeakManager::deleteQueuedPlayerLines() {
     std::lock_guard<std::mutex> lock(mtx);
 
-    std::queue<ScriptLine> tempQueue;
+    std::deque<ScriptLine> tempQueue;
     while (!scriptQueue.empty()) {
         const auto currentItem = scriptQueue.front();
-        scriptQueue.pop();
+        scriptQueue.pop_front();
         if (IsPlayerActorAlias(currentItem.actor, AIAgentManager::getInstance())) {
             SpeechTrace(currentItem.utteranceId, "queue_removed", "player_queue_cleared");
             continue;
         }
-        tempQueue.push(currentItem);
+        tempQueue.push_back(currentItem);
     }
 
     scriptQueue = std::move(tempQueue);
@@ -2910,6 +3057,13 @@ void SpeakManager::setProcessing(bool processing) {
     // logger::debug("[SpeakManager] Attempting to acquire mutex for setProcessing");
     std::unique_lock<std::mutex> lock(mtx);
     // logger::debug("[SpeakManager] Mutex acquired for setProcessing");
+    // A menu choice can arrive while a download owns the head. Publish it before releasing that claim.
+    if (!processing && !scriptQueue.empty() && scriptQueue.front().action != "__player_menu_tts") {
+        const auto choice = std::find_if(scriptQueue.begin(), scriptQueue.end(), [](const ScriptLine& line) {
+            return line.action == "__player_menu_tts";
+        });
+        if (choice != scriptQueue.end()) std::rotate(scriptQueue.begin(), choice, std::next(choice));
+    }
     isProcessing = processing;
     playerPlaybackOwned = false;
     ++processingClaimToken;
@@ -2977,7 +3131,7 @@ void SpeakManager::recoverFromProcessingFailure(const std::string& actorName) {
 
             if (front.actor == actorName || (failedIsPlayer && headIsPlayer) || (failedIsNarrator && headIsNarrator)) {
                 droppedLine = front;
-                scriptQueue.pop();
+                scriptQueue.pop_front();
                 droppedHead = true;
             }
         }
@@ -3379,12 +3533,14 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
     RE::Actor* npc = agent->getActor();
     AIAgentManager& aiam = AIAgentManager::getInstance();
 
+    const auto expected = getFirstItem();
     if (!npc) {
+        if (expected.held && expected.actor == agent->getActorName()) dropMatchingHeadItem(expected, true);
         logger::error("[SPEAKERMANAGER {}] Actor not instantiated for agent: {}",tid, agent->getActorName());
         return false;
     }
 
-    if (isProcessing) {
+    if (getProcessing() || expected.actor != agent->getActorName()) {
         logger::debug("[SPEAKERMANAGER {}] Manager is busy processing another request",tid);
         return false;
     }
@@ -3392,17 +3548,15 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
     if (!agent->isNarrator() && (!npc->GetActorRuntimeData().currentProcess || !npc->Is3DLoaded())) {
         logger::info("[SPEAKERMANAGER {}] Agent {} is not currently loaded for dialogue. Skipping.", tid,
                      agent->getActorName());
-        SpeechTrace(getFirstItem().utteranceId, "skipped", "actor_not_loaded");
-        DirectorScene::CompleteLine(getFirstItem(), false);
-        dequeueFirstItem();
-        setProcessing(false);
+        SpeechTrace(expected.utteranceId, "skipped", "actor_not_loaded");
+        if (dropMatchingHeadItem(expected, true)) DirectorScene::CompleteLine(expected, false);
         return false;
     }
 
     if (npc->IsDead()) {
-        logger::warn("[SPEAKERMANAGER {}] Actor {} is dead. Deleting agent and queue.",tid, agent->getActorName());
-        aiam.deleteAgentByName(agent->getActorName());
-        deleteQueue();
+        logger::warn("[SPEAKERMANAGER {}] Actor {} is dead. Skipping speech.", tid, expected.actor);
+        if (dropMatchingHeadItem(expected, true)) DirectorScene::CompleteLine(expected, false);
+        aiam.deleteAgentByName(expected.actor);
         return false;
     }
 
@@ -3412,10 +3566,8 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
 
     if (distance > MIN_DISTANCE) {
         logger::info("[SPEAKERMANAGER {}] {} is too far ({} units). Discarding speech.", tid,npc->GetDisplayFullName(), distance);
-        SpeechTrace(getFirstItem().utteranceId, "skipped", "actor_out_of_range");
-        DirectorScene::CompleteLine(getFirstItem(), false);
-        dequeueFirstItem();
-        setProcessing(false);
+        SpeechTrace(expected.utteranceId, "skipped", "actor_out_of_range");
+        if (dropMatchingHeadItem(expected, true)) DirectorScene::CompleteLine(expected, false);
         return false;
     }
 
@@ -3431,13 +3583,20 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
         }
     }
 
-    if (!isProcessing && !scriptQueue.empty()) {
-        setProcessing(true);
+    {
+        ScriptLine scriptLine("", "", "", "", "", "");
+        {
+            std::lock_guard lock(mtx);
+            if (isProcessing || scriptQueue.empty() || scriptQueue.front().queueId != expected.queueId) return false;
+            scriptLine = scriptQueue.front();
+            isProcessing = true;
+            playerPlaybackOwned = false;
+            ++processingClaimToken;
+        }
 
         logger::info("[SPEAKERMANAGER {}] SpeakManager is processing now for {}",
                      tid,agent->getActorName());
         
-        ScriptLine scriptLine = getFirstItem();
         if (ItemInteraction::HoldReaction(scriptLine, true, npc->GetFormID())) {
             dequeueFirstItem();
             setProcessing(false);
@@ -3465,25 +3624,6 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
 
         int res = 0;
 
-        if (scriptLine.actor != agent->getActorName()) {  // Character change
-            // If the mismatched item is a "Player" line, dequeue it â€” no NPC agent
-            // will ever match "Player", so it blocks the queue head forever.
-            if (IsPlayerActorAlias(scriptLine.actor, aiam)) {
-                logger::warn("[SPEAKERMANAGER {}] Dequeuing stuck Player line: '{}'", tid, scriptLine.subtitle);
-                SpeechTrace(scriptLine.utteranceId, "skipped", "player_on_npc_queue");
-                dequeueFirstItem();
-            }
-            {
-                std::lock_guard<std::mutex> lock(mtx);
-                currentPlaybackUtteranceId.clear();
-                currentPlaybackActor.clear();
-                currentPlaybackUtteranceConfirmed = false;
-            }
-            setProcessing(false);
-            endDialogue(npc, "");
-            return false;
-        }
-
         // A spoken line's expression is applied in DownloadAndPlay: by BFA when
         // it animates the line (its mood), else as the engine's override. A
         // line with nothing to speak only has the override, then leaves the queue.
@@ -3496,7 +3636,7 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
         if (!SM::trim(scriptLine.subtitle).empty()) {
             if (agent->isExternalLocked()) {
                 logger::info("[SPEAKERMANAGER {}] {} is locked, cannot speak ", tid, agent->getActorName());
-                deleteQueue(false);
+                if (dropMatchingHeadItem(scriptLine, true)) DirectorScene::CompleteLine(scriptLine, false);
                 {
                     std::lock_guard<std::mutex> lock(mtx);
                     currentPlaybackUtteranceId.clear();
@@ -3508,10 +3648,19 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
 
                 return false;
             }
+        }
 
-            if (agent) {
-                agent->setTalking(true);
-            }
+        const bool guarded = !agent->isNarrator() && scriptLine.directorSceneId.empty() &&
+                             (!AllowActorsOnScene || scriptLine.held);
+        std::string speechListener;
+        auto& spgResponse = SPGResponse::getInstance();
+        bool earlyRechat = false;
+        const bool whisperModeActive = PrismaUIBridge::GetCurrentChatboxMode() == "WHISPER";
+        bool bypassAllrechat = false;
+
+        // Publish subtitles and actions only after the downloaded line has passed its final check.
+        const auto startDialogue = [&]() {
+            agent->setTalking(true);
 
             auto* sm = RE::SubtitleManager::GetSingleton();
             releasePendingPlayerSubtitle();
@@ -3547,7 +3696,6 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
             logger::info("[SPEAKERMANAGER {}] Parsing scriptline actor:{} listener:{} text:{}", tid, scriptLine.actor,
                          scriptLine.action, scriptLine.subtitle);
 
-            std::string speechListener = "";
 
             if (!scriptLine.action.empty()) {
                 auto currentActor = aiam.getAgentByName(scriptLine.action);  // get listener
@@ -3670,16 +3818,7 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
                 }
             }
 
-            // Start playback
-
-            SPGResponse& spgResponse = SPGResponse::getInstance();
-            bool earlyRechat = false;
-            std::string phoneticTrimmed = SM::trim(scriptLine.phonetic);
             bool unfinished = spgResponse.isUnfinished();
-            const bool whisperModeActive = PrismaUIBridge::GetCurrentChatboxMode() == "WHISPER";
-
-            bool bypassAllrechat = false;
-
             if (!scriptLine.rechatTargetHint.empty()  && scriptLine.rechatTargetHint == "explicit_disable_rechat") {
                 logger::info("[EARLY RECHAT {}] Disabled by explicit_disable_rechat", tid);
                 bypassAllrechat = true;
@@ -3725,6 +3864,14 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
                     }
                 }
             }
+        };
+
+        if (!SM::trim(scriptLine.subtitle).empty()) {
+            const auto allowed = [&](RE::Actor* resolved) {
+                return !deferIfBusy(scriptLine, resolved == npc ? resolved : nullptr);
+            };
+            if (!guarded) startDialogue();
+            const auto phoneticTrimmed = SM::trim(scriptLine.phonetic);
             // Playback init
             float playbackVolumeBoost = scriptLine.volumeBoost;
             bool applyMuffleFilter = false;
@@ -3742,9 +3889,26 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
 
             SpeechTrace(scriptLine.utteranceId, "dequeued", "", std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - scriptLine.traceQueuedAt).count());
-            res = DownloadAndPlay(scriptLine.subtitle, preClip, postClip, agent->getActorName(), phoneticTrimmed,
-                                  playbackVolumeBoost, scriptLine.duration, applyMuffleFilter, scriptLine.ttsCacheKey,
-                                  scriptLine.interactionGeneration, scriptLine.utteranceId, SM::trim(scriptLine.expression));
+            if (guarded && !allowed(npc)) {
+                res = deferredPlayback;
+            } else {
+                res = DownloadAndPlay(scriptLine.subtitle, preClip, postClip, agent->getActorName(), phoneticTrimmed,
+                                      playbackVolumeBoost, scriptLine.duration, applyMuffleFilter, scriptLine.ttsCacheKey,
+                                      scriptLine.interactionGeneration, scriptLine.utteranceId, SM::trim(scriptLine.expression),
+                                      guarded ? &scriptLine : nullptr, allowed, startDialogue);
+            }
+            if (guarded && !hasTalked) {
+                if (res != deferredPlayback) dropMatchingHeadItem(scriptLine, true);
+                if (agent->isTalking() && agent->getActor() == npc) endDialogue(npc, "");
+                {
+                    std::lock_guard lock(mtx);
+                    currentPlaybackUtteranceId.clear();
+                    currentPlaybackActor.clear();
+                    currentPlaybackUtteranceConfirmed = false;
+                }
+                setProcessing(false);
+                return false;
+            }
 
             const bool playbackAborted = (res == 2);
             // Off may have cleared this line and On may already have queued a new one.
@@ -4163,6 +4327,11 @@ bool SpeakManager::processQueueHead(AIAgent *agent) {
         ItemInteraction::NarrationComplete(scriptLine.utteranceId, hasTalked && (res == 0 || res == 5));
 
         if (hasItems()) {  // More items in queue, so keep processing.
+            const auto next = getFirstItem();
+            if (next.held || next.actor != scriptLine.actor) {
+                if (hasTalked && !agent->isNarrator()) endDialogue(npc, "");
+                return false;
+            }
             return res != 2;
         } else {
             {
@@ -4378,9 +4547,11 @@ void SpeakManager::endDialogue(RE::Actor* npc, std::string lastline) {
         logger::warn("[SpeakManager] Failed to get FaceGen animation data for dialogue end");
     }
 
+    const auto* topics = RE::MenuTopicManager::GetSingleton();
     npc->AllowPCDialogue(true);
-    //npc->SetSpeakingDone(true); //1.0.13
-    clearVisibleSubtitles();
+    if (AllowActorsOnScene || ((!topics || !topics->menuOpen) && !npc->GetCurrentScene())) {
+        clearVisibleSubtitles();
+    }
 
     auto callback = RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor>();
     auto args = RE::MakeFunctionArguments(std::move(npc));

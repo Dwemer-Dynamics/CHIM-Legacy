@@ -16,10 +16,19 @@
 #include <vector>
 
 #include "Globals.h"
+#include "DialogueHold.h"
+#include <memory>
 #include "HeadVoiceVolumeUtils.h"
 
 // Track last event type for narration detection
 extern std::string lastEventType;
+
+// One per stream and speaker. Only the speech queue accesses these fields, under its mutex.
+struct DialogueHold::Reply {
+    RE::ActorHandle heldSpeaker;
+    std::chrono::steady_clock::time_point deadline{};
+    bool cancelled = false;
+};
 
 struct ScriptLine {
     std::string subtitle;
@@ -38,6 +47,12 @@ struct ScriptLine {
     int directorLine = 0;
     bool directorHasActions = false;
     bool rechatGenerated = false;
+    DialogueHold::Intent intent{};
+    std::uint64_t queueId = 0;
+    bool held = false;
+    RE::ActorHandle heldSpeaker;
+    std::shared_ptr<char[]> audio;
+    std::uint32_t audioSize = 0;
     float volumeBoost;  // Volume multiplier for shouting (1.0 = normal, 1.3 = 30% louder)
     float duration;     // Duration of the line in seconds, used for timing animations and lip sync
 
@@ -129,7 +144,9 @@ struct ScriptLine {
 
 class SpeakManager {
 private:
-    std::queue<ScriptLine> scriptQueue;
+    std::deque<ScriptLine> scriptQueue;
+    std::uint64_t nextQueueId = 0;
+    bool deferIfBusy(ScriptLine& line, RE::Actor* speaker);
     std::mutex mtx;  // Mutex for thread safety
     bool isProcessing;
     std::chrono::high_resolution_clock::time_point lastUsedTime;
@@ -295,13 +312,14 @@ public:
 
     // Method to get the first item in the queue
     ScriptLine getFirstItem();
+    ScriptLine nextForDispatch();
 
     // Method to get the first item in the queue
     ScriptLine getLastItem();
 
     // Method to dequeue the first item from the queue
     void dequeueFirstItem();
-    bool dropMatchingHeadItem(const ScriptLine& expectedLine);
+    bool dropMatchingHeadItem(const ScriptLine& expectedLine, bool cancelReply = false);
 
     // Check if queue has items
     bool hasItems();

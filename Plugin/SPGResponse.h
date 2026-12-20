@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DialogueHold.h"
 #include <deque>
 #include <mutex>
 #include <string>
@@ -10,6 +11,7 @@ struct ResponseItem {
     long long timestamp;
     std::string actor;
     bool rechatGenerated = false;
+    DialogueHold::Intent intent{};
 };
 
 class SPGResponse {
@@ -23,7 +25,8 @@ public:
     ResponseItem getLastItem(const std::string& key);
     int getSize(const std::string& key);
     ResponseItem getFirstItem(const std::string& key);
-    void decodeAndEnqueue(const std::string& data, bool rechatGenerated = false);
+    void decodeAndEnqueue(const std::string& data, bool rechatGenerated = false,
+                          DialogueHold::Intent intent = {});
     void eraseOldItems(const std::string& key);
     void clearQueue(const std::string& key);
     void moveFirstToLast(const std::string& key);
