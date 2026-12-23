@@ -7852,6 +7852,28 @@ void RefreshPlayerSpells(bool forceUpdate) {
     logger::trace("[PLAYER_SPELLS_UPDATE] Player spells updated ({} spells)", spellsList.size());
 }
 
+// Capture membership before the HTTP task runs. Leave room for the event text and both base64 layers.
+static std::string AutoDiarySnapshot()
+{
+    json names = json::array();
+    size_t remaining = 3072;
+    auto* player = RE::PlayerCharacter::GetSingleton();
+    for (const auto& agent : AIAgentManager::getInstance().getAgents()) {
+        if (!agent || agent->isNarrator()) continue;
+        auto* actor = agent->getActor();
+        if (!actor || actor == player || actor->IsDeleted() || actor->IsDisabled() || actor->IsDead()) continue;
+        const auto name = trim(agent->getActorName());
+        if (name.empty() || name.size() > 256 || name.find('|') != std::string::npos) continue;
+        const auto bytes = json(name).dump(-1, ' ', false, json::error_handler_t::replace).size() + 1;
+        if (bytes > remaining) continue;
+        remaining -= bytes;
+        names.push_back(name);
+    }
+    const auto snapshot = json{{"source", "auto_diary_v1"}, {"active_agents", names}}
+                              .dump(-1, ' ', false, json::error_handler_t::replace);
+    return HTTPManager::base64_encode(snapshot.data(), snapshot.size());
+}
+
 OnLoadedGame {
     PlaythroughSession::Connect([]() {
     logger::info("OnLoadedGame");
@@ -10538,9 +10560,9 @@ EventHandlers {
     On<RE::TESSleepStartEvent>([](const RE::TESSleepStartEvent* event) {
         char timeDateString[200];
         RE::Calendar::GetSingleton()->GetTimeDateString(timeDateString, 200, true);
-        HTTPManager::log(std::format("goodnight|{}|{}|(Context location: {})(In-game date: {}) {} goes to sleep",
+        HTTPManager::log(std::format("goodnight|{}|{}|(Context location: {})(In-game date: {}) {} goes to sleep|{}",
                          getCurrentTimeMillis(), GetGameTimeStamp(), GetPlayerLocation(), timeDateString,
-                         RE::PlayerCharacter::GetSingleton()->GetName()));
+                         RE::PlayerCharacter::GetSingleton()->GetName(), AutoDiarySnapshot()));
         
         // Note: Dynamic profile updates are now handled by timer system, not sleep events
     });
@@ -10810,9 +10832,9 @@ EventHandlers {
          SPGResponse::getInstance().clearAllQueues();  // To avoid trigger bored event from now
 
 
-         HTTPManager::log(std::format("waitstart|{}|{}|(Context location: {}) {} waits (roleplay fast-forwards and enters in time-lapse)", getCurrentTimeMillis(),
+         HTTPManager::log(std::format("waitstart|{}|{}|(Context location: {}) {} waits (roleplay fast-forwards and enters in time-lapse)|{}", getCurrentTimeMillis(),
                                       GetGameTimeStamp(), GetPlayerLocation(),
-                                      RE::PlayerCharacter::GetSingleton()->GetDisplayFullName()));
+                                      RE::PlayerCharacter::GetSingleton()->GetDisplayFullName(), AutoDiarySnapshot()));
         
     });
 
