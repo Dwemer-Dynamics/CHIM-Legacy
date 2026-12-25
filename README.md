@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> This is CHIM (Legacy). The new CHIM is at https://github.com/Dwemer-Dynamics/CHIM
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/chim-title-dark.png">
