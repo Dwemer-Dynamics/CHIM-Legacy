@@ -1,6 +1,6 @@
 # Working with CHIM
 
-- CHIM is the Skyrim client. [CHIM source](https://github.com/Dwemer-Dynamics/CHIM) and [HerikaServer source](https://github.com/Dwemer-Dynamics/HerikaServer) are independent repositories.
+- CHIM is the Skyrim client. [CHIM source](https://github.com/Dwemer-Dynamics/CHIM-Legacy) and [HerikaServer source](https://github.com/Dwemer-Dynamics/HerikaServer) are independent repositories.
 - Read [agent-guide.md](agent-guide.md) for behavior, configuration and diagnostics; [building.md](building.md) for source builds; [custom-plugins.md](custom-plugins.md) for extension development.
 - First identify whether this is an installed mod, source checkout or running server. Do not run checkout build commands inside an installed mod folder.
 - Use the installed version and matching source revision. Online branch links may describe newer behavior than this bundled guide.
