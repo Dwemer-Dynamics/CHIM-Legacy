@@ -2,7 +2,7 @@
 
 ## Native plugin
 
-Build from a clone of [CHIM](https://github.com/Dwemer-Dynamics/CHIM), not an extracted release. Use Windows, a Visual Studio C++ toolchain supporting C++23, Windows SDK, CMake 3.21 or newer, Ninja and bootstrapped vcpkg. Set `VCPKG_ROOT` to that vcpkg checkout. Dependency versions/registry pins are in `Plugin/vcpkg.json`, `Plugin/vcpkg-configuration.json` and `.gitmodules`; keep the recorded submodule revisions.
+Build from a clone of [CHIM (Legacy)](https://github.com/Dwemer-Dynamics/CHIM-Legacy), not an extracted release. Use Windows, a Visual Studio C++ toolchain supporting C++23, Windows SDK, CMake 3.21 or newer, Ninja and bootstrapped vcpkg. Set `VCPKG_ROOT` to that vcpkg checkout. Dependency versions/registry pins are in `Plugin/vcpkg.json`, `Plugin/vcpkg-configuration.json` and `.gitmodules`; keep the recorded submodule revisions.
 
 Run in an **x64 Developer PowerShell** from the CHIM repository root:
 
